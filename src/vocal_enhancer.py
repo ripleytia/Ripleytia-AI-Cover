@@ -175,3 +175,103 @@ def compute_ensemble_f0_consensus(
     # Median filtering to eliminate octave jumps and glitches
     f0_smooth = scipy.signal.medfilt(f0_clean, kernel_size=5)
     return f0_smooth
+
+
+def apply_consonant_transient_recovery(
+    orig_vocal_path: str,
+    proc_vocal_path: str,
+    output_path: str = None,
+    amount: float = 0.30,
+    progress_cb=None,
+) -> str:
+    """
+    V5 Unvoiced Consonant Transient Recovery:
+    Detects crisp voiceless consonant bursts ('t, p, k, s, ş, ç, f') in the original clean vocal
+    (high ZCR > 0.14 + high centroid > 2800Hz + sharp onset energy) and blends a subtle
+    2.2 kHz - 10.5 kHz transient snap back into the RVC vocal so rapid lyrics and rap never slur.
+    """
+    if amount <= 0.01 or not os.path.exists(orig_vocal_path) or not os.path.exists(proc_vocal_path):
+        return proc_vocal_path
+
+    if not output_path:
+        output_path = proc_vocal_path
+
+    try:
+        y_orig, sr_orig = sf.read(orig_vocal_path, dtype="float32")
+        y_proc, sr_proc = sf.read(proc_vocal_path, dtype="float32")
+
+        if y_orig.ndim == 1:
+            y_orig = np.stack([y_orig, y_orig], axis=-1)
+        if y_proc.ndim == 1:
+            y_proc = np.stack([y_proc, y_proc], axis=-1)
+
+        if sr_orig != sr_proc:
+            ch0 = librosa.resample(y_orig[:, 0], orig_sr=sr_orig, target_sr=sr_proc)
+            ch1 = librosa.resample(y_orig[:, 1], orig_sr=sr_orig, target_sr=sr_proc)
+            y_orig = np.stack([ch0, ch1], axis=-1)
+            sr_orig = sr_proc
+
+        min_len = min(len(y_orig), len(y_proc))
+        if min_len < int(sr_orig * 0.25):
+            return proc_vocal_path
+        y_orig = y_orig[:min_len]
+        y_proc = y_proc[:min_len]
+
+        mono_orig = np.mean(y_orig, axis=-1)
+        hop_length = max(128, int(sr_orig * 0.010))
+        frame_length = hop_length * 2
+
+        zcr = librosa.feature.zero_crossing_rate(y=mono_orig, frame_length=frame_length, hop_length=hop_length)[0]
+        centroid = librosa.feature.spectral_centroid(y=mono_orig, sr=sr_orig, n_fft=frame_length, hop_length=hop_length)[0]
+        rms = librosa.feature.rms(y=mono_orig, frame_length=frame_length, hop_length=hop_length)[0]
+        db_rms = librosa.amplitude_to_db(rms, ref=np.max)
+
+        # Unvoiced sharp consonant criteria: high ZCR, bright centroid, audible syllable energy
+        is_cons = (zcr > 0.14) & (centroid > 2600.0) & (db_rms > -40.0)
+        if not np.any(is_cons):
+            return proc_vocal_path
+
+        mask_samples = np.zeros(min_len, dtype=np.float32)
+        for i, flag in enumerate(is_cons):
+            if flag:
+                s = i * hop_length
+                e = min(min_len, s + hop_length)
+                mask_samples[s:e] = 1.0
+
+        # Smooth fast 10ms envelope
+        win_len = max(5, int(sr_orig * 0.010))
+        win = np.hanning(win_len)
+        win /= np.sum(win)
+        mask_samples = np.clip(scipy.signal.convolve(mask_samples, win, mode="same"), 0.0, 1.0)
+
+        # Bandpass original consonants (2.2 kHz - 10.5 kHz) so low voice pitch doesn't leak back
+        nyq = sr_orig * 0.5
+        lo = 2200.0 / nyq
+        hi = min(10500.0, nyq - 500.0) / nyq
+        if lo >= hi:
+            return proc_vocal_path
+        b, a = scipy.signal.butter(2, [lo, hi], btype="bandpass")
+        orig_cons_band = scipy.signal.filtfilt(b, a, y_orig, axis=0)
+
+        mask_2d = mask_samples[:, None]
+        blend = float(np.clip(amount, 0.0, 0.55))
+        enhanced = y_proc + mask_2d * blend * (orig_cons_band - y_proc * 0.35)
+
+        peak = float(np.max(np.abs(enhanced)))
+        if peak > 0.999:
+            enhanced *= 0.999 / peak
+
+        cons_pct = float(np.mean(mask_samples > 0.3)) * 100.0
+        if progress_cb:
+            progress_cb(f"   [Sert Ünsüz Koruması V5] %{cons_pct:.1f} diksiyon / patlamalı hece netliği korundu.")
+
+        tmp_out = output_path + ".cons_tmp.wav"
+        sf.write(tmp_out, enhanced.astype(np.float32), sr_orig)
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        os.replace(tmp_out, output_path)
+        return output_path
+    except Exception as e:
+        print(f"[Ünsüz Koruma Hatası] {e}")
+        return proc_vocal_path
+

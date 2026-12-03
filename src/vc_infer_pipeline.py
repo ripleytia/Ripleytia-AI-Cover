@@ -39,24 +39,27 @@ def cache_harvest_f0(input_audio_path, fs, f0max, f0min, frame_period):
 
 
 def change_rms(data1, sr1, data2, sr2, rate):  # 1是输入音频，2是输出音频,rate是2的占比
-    # print(data1.max(),data2.max())
-    rms1 = librosa.feature.rms(
-        y=data1, frame_length=sr1 // 2 * 2, hop_length=sr1 // 2
-    )  # 每半秒一个点
-    rms2 = librosa.feature.rms(y=data2, frame_length=sr2 // 2 * 2, hop_length=sr2 // 2)
+    # V5 Upgrade: 20ms micro-dynamic window (vs legacy 500ms coarse blocks)
+    # Prevents volume pumping and preserves rapid rap/vibrato/whisper dynamics cleanly.
+    win1 = max(64, (sr1 // 50) * 2)
+    hop1 = max(32, sr1 // 50)
+    win2 = max(64, (sr2 // 50) * 2)
+    hop2 = max(32, sr2 // 50)
+    rms1 = librosa.feature.rms(y=data1, frame_length=win1, hop_length=hop1)
+    rms2 = librosa.feature.rms(y=data2, frame_length=win2, hop_length=hop2)
     rms1 = torch.from_numpy(rms1)
     rms1 = F.interpolate(
-        rms1.unsqueeze(0), size=data2.shape[0], mode="linear"
+        rms1.unsqueeze(0), size=data2.shape[0], mode="linear", align_corners=False
     ).squeeze()
     rms2 = torch.from_numpy(rms2)
     rms2 = F.interpolate(
-        rms2.unsqueeze(0), size=data2.shape[0], mode="linear"
+        rms2.unsqueeze(0), size=data2.shape[0], mode="linear", align_corners=False
     ).squeeze()
+    rms1 = torch.max(rms1, torch.zeros_like(rms1) + 1e-6)
     rms2 = torch.max(rms2, torch.zeros_like(rms2) + 1e-6)
-    data2 *= (
-        torch.pow(rms1, torch.tensor(1 - rate))
-        * torch.pow(rms2, torch.tensor(rate - 1))
-    ).numpy()
+    gain = torch.pow(rms1, torch.tensor(1 - rate)) * torch.pow(rms2, torch.tensor(rate - 1))
+    gain = torch.clamp(gain, 0.15, 4.5)
+    data2 *= gain.numpy()
     return data2
 
 
@@ -91,6 +94,26 @@ class VC(object):
         # Insert an else here to grab "xla" devices if available. TO DO later. Requires the torch_xla.core.xla_model library
         # Else wise return the "cpu" as a torch device,
         return torch.device("cpu")
+
+    def get_f0_fcpe_computation(self, x, f0_min, f0_max, p_len):
+        """V5 SOTA FCPE (Fast Context-based Pitch Estimation) via torchfcpe."""
+        import torchfcpe
+        if not hasattr(self, "model_fcpe") or self.model_fcpe is None:
+            self.model_fcpe = torchfcpe.spawn_bundled_infer_model(device=str(self.device))
+        wav_t = torch.from_numpy(x.astype(np.float32)).unsqueeze(0).unsqueeze(-1).to(self.device)
+        f0 = self.model_fcpe.infer(
+            wav_t,
+            sr=self.sr,
+            decoder_mode="local_argmax",
+            threshold=0.006,
+            f0_min=float(f0_min),
+            f0_max=float(f0_max),
+            interp_uv=False,
+            output_interp_target_length=int(p_len),
+        )
+        f0_np = f0.squeeze().detach().cpu().numpy().astype(np.float32)
+        f0_np[f0_np < f0_min] = 0.0
+        return f0_np
 
     # Fork Feature: Compute f0 with the crepe method
     def get_f0_crepe_computation(
@@ -327,6 +350,35 @@ class VC(object):
                     os.path.join(BASE_DIR, 'rvc_models', 'rmvpe.pt'), is_half=self.is_half, device=self.device
                 )
             f0 = self.model_rmvpe.infer_from_audio(x, thred=0.03)
+
+        elif f0_method == "fcpe":
+            f0 = self.get_f0_fcpe_computation(x, f0_min, f0_max, p_len)
+
+        elif f0_method == "ensemble_consensus":
+            # V5 True Multi-Architecture F0 Consensus: RMVPE + FCPE Fusion
+            if hasattr(self, "model_rmvpe") == False:
+                from rmvpe import RMVPE
+                self.model_rmvpe = RMVPE(
+                    os.path.join(BASE_DIR, 'rvc_models', 'rmvpe.pt'), is_half=self.is_half, device=self.device
+                )
+            f0_rmvpe = self.model_rmvpe.infer_from_audio(x, thred=0.03)
+            try:
+                f0_fcpe = self.get_f0_fcpe_computation(x, f0_min, f0_max, len(f0_rmvpe))
+                min_l = min(len(f0_rmvpe), len(f0_fcpe))
+                r = f0_rmvpe[:min_l].astype(np.float32)
+                c = f0_fcpe[:min_l].astype(np.float32)
+                fused = r.copy()
+                both_v = (r > 0) & (c > 0)
+                # When both agree closely (<10% diff), fuse weighted mean (0.55 RMVPE + 0.45 FCPE)
+                close = both_v & (np.abs(r - c) / np.maximum(r, 1e-3) < 0.10)
+                fused[close] = 0.55 * r[close] + 0.45 * c[close]
+                # If RMVPE dropped to unvoiced while FCPE sees steady pitch, fill with FCPE
+                fill_c = (r == 0) & (c > f0_min)
+                fused[fill_c] = c[fill_c]
+                f0 = signal.medfilt(fused, kernel_size=3)
+            except Exception as fe:
+                print(f"[F0 Consensus FCPE Uyarısı] RMVPE fallback: {fe}")
+                f0 = f0_rmvpe
 
         elif "hybrid" in f0_method:
             # Perform hybrid median pitch estimation

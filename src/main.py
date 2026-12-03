@@ -139,7 +139,7 @@ def get_rvc_model(voice_model, is_webui):
     return os.path.join(model_dir, rvc_model_filename), os.path.join(model_dir, rvc_index_filename) if rvc_index_filename else ''
 
 
-def get_audio_paths(song_dir, uvr_model=None):
+def get_audio_paths(song_dir, uvr_model=None, v5_flags=None):
     manifest_path = os.path.join(song_dir, 'cache_manifest.json')
     if os.path.exists(manifest_path):
         try:
@@ -147,6 +147,9 @@ def get_audio_paths(song_dir, uvr_model=None):
                 manifest = json.load(f)
             if uvr_model is not None and manifest.get('uvr_model') and manifest.get('uvr_model') != uvr_model:
                 return None, None, None, None
+            if v5_flags is not None and uvr_model == "UVR5 Special 4":
+                if manifest.get('v5_flags') != v5_flags:
+                    return None, None, None, None
             paths = (
                 manifest.get('orig_song_path'),
                 manifest.get('instrumentals_path'),
@@ -228,7 +231,8 @@ def display_progress(message, percent, is_webui, progress=None):
         print(message)
 
 
-def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type, aggressive_dereverb=False, uvr_model="Default RVC", progress=None):
+def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type, aggressive_dereverb=False, uvr_model="Default RVC", progress=None,
+                    enable_pre_restore=True, enable_crowd_removal=False, enable_tta=False, enable_6stem=False):
     keep_orig = False
     if input_type == 'yt':
         display_progress('[~] Downloading song...', 0, is_webui, progress)
@@ -242,6 +246,19 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
 
     song_output_dir = os.path.join(output_dir, song_id)
     orig_song_path = convert_to_stereo(orig_song_path)
+
+    # V5 Pre-UVR Audio Restoration (De-Clipper & MP3 Artifact Smoothing)
+    clean_input_for_uvr = orig_song_path
+    if enable_pre_restore:
+        try:
+            from audio_restorer_v5 import restore_input_audio_v5
+            restored_wav = os.path.join(song_output_dir, f"{song_id}_pre_restored.wav")
+            clean_input_for_uvr = restore_input_audio_v5(
+                orig_song_path, restored_wav, enable_declip=True, enable_deartifact=True,
+                progress_cb=lambda msg: display_progress(msg, 0.04, is_webui, progress)
+            )
+        except Exception as pre_err:
+            print(f"[Pre-Restore Uyarisi] {pre_err}")
 
     uvr5_models_dir = mdxnet_models_dir
 
@@ -267,7 +284,229 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
         except ImportError:
             raise_exception("Gerekli kutuphaneler eksik. Lutfen 'pip install audio-separator' komutunu calistirin.", is_webui)
 
-    if uvr_model == "UVR5 Special 3":
+    def _clear_cuda():
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    stems_6_paths = {}
+
+    if uvr_model == "UVR5 Special 4":
+        Separator = _ensure_mdxc_patched()
+        v5_overlap = 8 if enable_tta else 4
+        special4_params = {"segment_size": 256, "batch_size": 1, "overlap": v5_overlap, "override_model_segment_size": False}
+
+        def _s4_stem_path(output_files, stem_name, base_dir=song_output_dir):
+            needle = f"({stem_name.lower()})"
+            matches = [os.path.join(base_dir, name) for name in output_files if needle in os.path.basename(name).lower()]
+            if not matches:
+                raise RuntimeError(f"UVR5 Special 4 output stem not found: {stem_name}; files={output_files}")
+            return matches[0]
+
+        vocal_candidates = []
+        inst_candidates = []
+
+        # Stage 1: BS-Roformer 1297 (Ultra High-SDR Base Architecture)
+        display_progress('[~] [UVR5 Special 4 - 1/6] BS-Roformer 1297 (SDR 12.97) ile ana vokal/enstrüman ayrımı...', 0.06, is_webui, progress)
+        sep1 = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, mdxc_params=special4_params)
+        sep1.load_model(model_filename='model_bs_roformer_ep_317_sdr_12.9755.ckpt')
+        res1 = sep1.separate(clean_input_for_uvr)
+        bs_vocals = _s4_stem_path(res1, 'Vocals')
+        bs_inst = _s4_stem_path(res1, 'Instrumental')
+        if enable_tta:
+            try:
+                from audio_restorer_v5 import apply_tta_pitch_separation
+                display_progress('[~] [UVR5 Special 4 - TTA ±2st] İnatçı frekans maskeleme kırılıyor...', 0.09, is_webui, progress)
+                tta_v = apply_tta_pitch_separation(sep1, clean_input_for_uvr, song_output_dir, stem_target='Vocals', progress_cb=lambda m: display_progress(m, 0.10, is_webui, progress))
+                if tta_v:
+                    bs_vocals = tta_v
+            except Exception as tta_err:
+                print(f"[TTA Uyarisi] {tta_err}")
+        vocal_candidates.append(bs_vocals)
+        inst_candidates.append(bs_inst)
+        del sep1
+        _clear_cuda()
+
+        # Stage 2: MelBand InstVoc Duality V2 + MelBand Inst V2 (Complementary Roformer Architecture)
+        display_progress('[~] [UVR5 Special 4 - 2/6] InstVoc Duality V2 & Inst V2 ile faz/enstrüman referansı...', 0.14, is_webui, progress)
+        sep2 = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+        sep2.load_model(model_filename='melband_roformer_instvox_duality_v2.ckpt')
+        res2 = sep2.separate(clean_input_for_uvr)
+        vocal_candidates.append(_s4_stem_path(res2, 'Vocals'))
+        inst_candidates.append(_s4_stem_path(res2, 'Instrumental'))
+        del sep2
+        _clear_cuda()
+
+        if os.path.exists(os.path.join(uvr5_models_dir, 'melband_roformer_inst_v2.ckpt')):
+            try:
+                sep2b = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, output_single_stem='Instrumental', mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+                sep2b.load_model(model_filename='melband_roformer_inst_v2.ckpt')
+                res2b = sep2b.separate(clean_input_for_uvr)
+                inst_candidates.append(_s4_stem_path(res2b, 'Instrumental'))
+                del sep2b
+                _clear_cuda()
+            except Exception as iv2_e:
+                print(f"[InstV2 Uyarisi] {iv2_e}")
+
+        # Stage 3: Cross-Architecture MDX23C-8KFFT-InstVoc HQ 2 (Breaks guitar/cymbal bleed)
+        display_progress('[~] [UVR5 Special 4 - 3/6] MDX23C 8KFFT HQ 2 (Çapraz Sinir Ağı) çalıştırılıyor...', 0.20, is_webui, progress)
+        try:
+            sep3 = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, output_single_stem='Vocals', mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+            sep3.load_model(model_filename='MDX23C-8KFFT-InstVoc_HQ_2.ckpt')
+            res3 = sep3.separate(clean_input_for_uvr)
+            vocal_candidates.append(_s4_stem_path(res3, 'Vocals'))
+            del sep3
+            _clear_cuda()
+        except Exception as mdx23_err:
+            print(f"[MDX23C Fallback] Kimberley MelBand kullaniliyor: {mdx23_err}")
+            try:
+                sep3f = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, output_single_stem='Vocals', mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+                sep3f.load_model(model_filename='vocals_mel_band_roformer.ckpt')
+                res3f = sep3f.separate(clean_input_for_uvr)
+                vocal_candidates.append(_s4_stem_path(res3f, 'Vocals'))
+                del sep3f
+                _clear_cuda()
+            except Exception as kim_err:
+                print(f"[Kimberley Fallback Uyarisi] {kim_err}")
+
+        # Stage 4: STFT Complex Frequency-Domain Ensemble Merging (Vocal Shield V3)
+        display_progress('[~] [UVR5 Special 4 - 4/6] STFT Spektral & Faz Bazlı Çapraz Mimari Konsensüsü (Shield V3)...', 0.26, is_webui, progress)
+        from vocal_shield import compute_multi_model_spectral_ensemble, apply_spectral_shield_v3
+        s4_vocals_fused = os.path.join(song_output_dir, f"{song_id}_UVR5Special4_VocalSpectralEnsemble.wav")
+        w_v_low = [0.45, 0.35, 0.20][:len(vocal_candidates)]
+        w_v_high = [0.35, 0.25, 0.40][:len(vocal_candidates)]
+        vocals_path = compute_multi_model_spectral_ensemble(
+            vocal_candidates, s4_vocals_fused, mode='vocal', weights_low=w_v_low, weights_high=w_v_high,
+            progress_cb=lambda m: display_progress(m, 0.27, is_webui, progress)
+        )
+
+        s4_inst_fused = os.path.join(song_output_dir, f"{song_id}_UVR5Special4_InstSpectralEnsemble.wav")
+        instrumentals_path = compute_multi_model_spectral_ensemble(
+            inst_candidates, s4_inst_fused, mode='instrumental',
+            progress_cb=lambda m: display_progress(m, 0.28, is_webui, progress)
+        )
+
+        # Stage 5: Conditional Concert / Crowd & Applause Removal + DeNoise
+        if enable_crowd_removal:
+            display_progress('[~] [UVR5 Special 4 - 5/6] Konser & Seyirci Alkış İmhası (Crowd HQ + DeNoise) çalışıyor...', 0.31, is_webui, progress)
+            try:
+                sep_cr_v = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir)
+                sep_cr_v.load_model(model_filename='UVR-MDX-NET_Crowd_HQ_1.onnx')
+                res_cr_v = sep_cr_v.separate(vocals_path)
+                # Non-crowd stem is the secondary / instrumental output of Crowd_HQ
+                clean_v_cand = [os.path.join(song_output_dir, f) for f in res_cr_v if 'crowd' not in os.path.basename(f).lower() and '(vocals)' not in os.path.basename(f).lower()]
+                if clean_v_cand:
+                    vocals_path = clean_v_cand[0]
+                res_cr_i = sep_cr_v.separate(instrumentals_path)
+                clean_i_cand = [os.path.join(song_output_dir, f) for f in res_cr_i if 'crowd' not in os.path.basename(f).lower() and '(vocals)' not in os.path.basename(f).lower()]
+                if clean_i_cand:
+                    instrumentals_path = clean_i_cand[0]
+                del sep_cr_v
+                _clear_cuda()
+            except Exception as cr_err:
+                print(f"[Crowd HQ Uyarisi] {cr_err}")
+
+            try:
+                sep_dn = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir)
+                sep_dn.load_model(model_filename='UVR-DeNoise.pth')
+                res_dn = sep_dn.separate(vocals_path)
+                dn_cand = [os.path.join(song_output_dir, f) for f in res_dn if 'no noise' in os.path.basename(f).lower() or 'denoise' in os.path.basename(f).lower()]
+                if dn_cand:
+                    vocals_path = dn_cand[0]
+                elif res_dn:
+                    vocals_path = os.path.join(song_output_dir, res_dn[0])
+                del sep_dn
+                _clear_cuda()
+            except Exception as dn_err:
+                print(f"[DeNoise Uyarisi] {dn_err}")
+
+        # Stage 6: Karaoke Lead/Backup + Dry-Core Dual-Stage De-Echo / De-Reverb
+        display_progress('[~] [UVR5 Special 4 - 6/6] Lead/Back Vokal Ayrımı & Kuru Çekirdek Korumalı Çift De-Reverb...', 0.35, is_webui, progress)
+        sep4 = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+        sep4.load_model(model_filename='mel_band_roformer_karaoke_gabox.ckpt')
+        res4 = sep4.separate(vocals_path)
+        main_vocals_path = _s4_stem_path(res4, 'Vocals')
+        backup_vocals_path = _s4_stem_path(res4, 'Instrumental')
+        del sep4
+        _clear_cuda()
+
+        dereverb_in = main_vocals_path
+        if enable_crowd_removal or aggressive_dereverb:
+            try:
+                sep_de = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir)
+                sep_de.load_model(model_filename='UVR-De-Echo-Normal.pth')
+                res_de = sep_de.separate(dereverb_in)
+                no_echo = [os.path.join(song_output_dir, f) for f in res_de if 'no echo' in os.path.basename(f).lower()]
+                if no_echo:
+                    dereverb_in = no_echo[0]
+                del sep_de
+                _clear_cuda()
+            except Exception as de_err:
+                print(f"[De-Echo Uyarisi] {de_err}")
+
+        # Anvuew MelBand De-Reverb (SDR 19.17) + Dry-Core Spectral Shield V3
+        sep5 = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, output_single_stem='noreverb', mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False})
+        sep5.load_model(model_filename='dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt')
+        sep5.model_instance.primary_stem_name = 'noreverb'
+        sep5.model_instance.secondary_stem_name = 'reverb'
+        res5 = sep5.separate(dereverb_in)
+        try:
+            dereverb_stage1 = _s4_stem_path(res5, 'noreverb')
+        except Exception:
+            dereverb_stage1 = os.path.join(song_output_dir, res5[0])
+        del sep5
+        _clear_cuda()
+
+        # Pass 2 BS-Roformer De-Reverb for stubborn cathedral/concert echo
+        dereverb_stage2 = dereverb_stage1
+        if aggressive_dereverb or enable_crowd_removal:
+            try:
+                sep5b = Separator(log_level=30, output_dir=song_output_dir, model_file_dir=uvr5_models_dir, output_single_stem='noreverb', mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 2, "override_model_segment_size": False})
+                sep5b.load_model(model_filename='deverb_bs_roformer_8_384dim_10depth.ckpt')
+                sep5b.model_instance.primary_stem_name = 'noreverb'
+                sep5b.model_instance.secondary_stem_name = 'reverb'
+                res5b = sep5b.separate(dereverb_stage1)
+                dereverb_stage2 = _s4_stem_path(res5b, 'noreverb')
+                del sep5b
+                _clear_cuda()
+            except Exception:
+                pass
+
+        main_vocals_dereverb_path = os.path.join(song_output_dir, f"{song_id}_UVR5Special4_LeadDryProtected.wav")
+        main_vocals_dereverb_path = apply_spectral_shield_v3(
+            ref_path=main_vocals_path,
+            proc_path=dereverb_stage2,
+            output_path=main_vocals_dereverb_path,
+            stem_label='Lead Vokal',
+            mode='dereverb',
+            progress_cb=lambda msg: display_progress(msg, 0.39, is_webui, progress),
+        )
+
+        # Stage 7 (Optional): 6-Stem Demucs v4 Extraction for Mini DAW Mixer
+        if enable_6stem:
+            display_progress('[~] [UVR5 Special 4 - 6-Stem] Davul, Bas, Gitar, Piyano ve Yaylılar ayrıştırılıyor...', 0.41, is_webui, progress)
+            try:
+                stems_dir = os.path.join(song_output_dir, 'stems_6')
+                os.makedirs(stems_dir, exist_ok=True)
+                sep6 = Separator(log_level=30, output_dir=stems_dir, model_file_dir=uvr5_models_dir)
+                sep6.load_model(model_filename='htdemucs_6s.yaml')
+                res6 = sep6.separate(instrumentals_path)
+                for fn in res6:
+                    low = fn.lower()
+                    fp = os.path.join(stems_dir, fn)
+                    for key in ('drums', 'bass', 'guitar', 'piano', 'other'):
+                        if f'({key})' in low:
+                            stems_6_paths[key] = fp
+                del sep6
+                _clear_cuda()
+            except Exception as st6_err:
+                print(f"[6-Stem Demucs Uyarisi] {st6_err}")
+
+    elif uvr_model == "UVR5 Special 3":
         Separator = _ensure_mdxc_patched()
         special3_params = {"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False}
 
@@ -489,10 +728,17 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
             json.dump({
                 'uvr_model': uvr_model,
                 'aggressive_dereverb': aggressive_dereverb,
+                'v5_flags': {
+                    'pre_restore': bool(enable_pre_restore),
+                    'crowd': bool(enable_crowd_removal),
+                    'tta': bool(enable_tta),
+                    'stem6': bool(enable_6stem),
+                },
                 'orig_song_path': orig_song_path,
                 'instrumentals_path': instrumentals_path,
                 'main_vocals_dereverb_path': main_vocals_dereverb_path,
                 'backup_vocals_path': backup_vocals_path,
+                'stems_6_paths': stems_6_paths,
             }, f, indent=2)
     except Exception:
         pass
@@ -507,18 +753,14 @@ def voice_change(voice_model, vocals_path, output_path, pitch_change, f0_method,
     hubert_model = load_hubert(device, config.is_half, os.path.join(rvc_models_dir, 'hubert_base.pt'))
     cpt, version, net_g, tgt_sr, vc = get_vc(device, config.is_half, config, rvc_model_path)
 
-    actual_f0_method = f0_method
+    # V5 supports native 'fcpe' and true RMVPE+FCPE 'ensemble_consensus' inside vc_infer_pipeline
     if f0_method == 'ensemble_consensus':
-        print('[~] Ensemble F0 Consensus devrede: Coklu model frekans haritasi cikariliyor...')
-        try:
-            from vocal_enhancer import compute_ensemble_f0_consensus
-            _ = compute_ensemble_f0_consensus(vocals_path)
-        except Exception as e:
-            print(f"[Ensemble F0 Consensus Uyarisi] {e}")
-        actual_f0_method = 'rmvpe'
+        print('[~] Ensemble F0 Consensus V5 devrede: RMVPE + FCPE hibrit ton haritasi cikariliyor...')
+    elif f0_method == 'fcpe':
+        print('[~] FCPE V5 devrede: Ultra hizli & catlamasiz kontekst pitch cikariliyor...')
 
     # convert main vocals
-    rvc_infer(rvc_index_path, index_rate, vocals_path, output_path, pitch_change, actual_f0_method, cpt, version, net_g, filter_radius, tgt_sr, rms_mix_rate, protect, crepe_hop_length, vc, hubert_model)
+    rvc_infer(rvc_index_path, index_rate, vocals_path, output_path, pitch_change, f0_method, cpt, version, net_g, filter_radius, tgt_sr, rms_mix_rate, protect, crepe_hop_length, vc, hubert_model)
     del hubert_model, cpt
     gc.collect()
 
@@ -594,7 +836,11 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
                         force_reprocess=False, auto_mode=False, auto_mode_callback=None, progress=gr.Progress(),
                         enable_deesser=True, enable_studio_eq=True, enable_doubler=False, enable_sidechain=True,
                         enable_lufs_mastering=True, enable_breath_passthrough=True, formant_shift=0.0,
-                        generate_harmonies=False, harmony_mode="3rd_and_5th", dynamic_pitch_rules=""):
+                        generate_harmonies=False, harmony_mode="3rd_and_5th", dynamic_pitch_rules="",
+                        # --- V5.0 New Parameters ---
+                        enable_pre_restore=True, enable_crowd_removal=False, enable_tta=False, enable_6stem=False,
+                        enable_auto_eq_match=True, enable_analog_air=True, enable_ms_stereo=False,
+                        enable_consonant_recovery=True, convert_backup_vocals=False, duet_rules=""):
     try:
         pitch_change = to_float(pitch_change, 0)
         pitch_change_all = to_float(pitch_change_all, 0)
@@ -639,18 +885,34 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
                 raise_exception(error_msg, is_webui)
 
         song_dir = os.path.join(output_dir, song_id)
+        v5_flags = {
+            'pre_restore': bool(enable_pre_restore),
+            'crowd': bool(enable_crowd_removal),
+            'tta': bool(enable_tta),
+            'stem6': bool(enable_6stem),
+        }
 
         if not os.path.exists(song_dir):
             os.makedirs(song_dir)
-            orig_song_path, vocals_path, instrumentals_path, main_vocals_path, backup_vocals_path, main_vocals_dereverb_path = preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type, aggressive_dereverb=aggressive_dereverb, uvr_model=uvr_model, progress=progress)
+            orig_song_path, vocals_path, instrumentals_path, main_vocals_path, backup_vocals_path, main_vocals_dereverb_path = preprocess_song(
+                song_input, mdx_model_params, song_id, is_webui, input_type,
+                aggressive_dereverb=aggressive_dereverb, uvr_model=uvr_model, progress=progress,
+                enable_pre_restore=enable_pre_restore, enable_crowd_removal=enable_crowd_removal,
+                enable_tta=enable_tta, enable_6stem=enable_6stem,
+            )
 
         else:
             vocals_path, main_vocals_path = None, None
-            paths = get_audio_paths(song_dir, uvr_model=uvr_model)
+            paths = get_audio_paths(song_dir, uvr_model=uvr_model, v5_flags=v5_flags)
 
             # if any of the audio files aren't available or keep intermediate files, rerun preprocess
             if force_reprocess or any(path is None for path in paths):
-                orig_song_path, vocals_path, instrumentals_path, main_vocals_path, backup_vocals_path, main_vocals_dereverb_path = preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type, aggressive_dereverb=aggressive_dereverb, uvr_model=uvr_model, progress=progress)
+                orig_song_path, vocals_path, instrumentals_path, main_vocals_path, backup_vocals_path, main_vocals_dereverb_path = preprocess_song(
+                    song_input, mdx_model_params, song_id, is_webui, input_type,
+                    aggressive_dereverb=aggressive_dereverb, uvr_model=uvr_model, progress=progress,
+                    enable_pre_restore=enable_pre_restore, enable_crowd_removal=enable_crowd_removal,
+                    enable_tta=enable_tta, enable_6stem=enable_6stem,
+                )
             else:
                 orig_song_path, instrumentals_path, main_vocals_dereverb_path, backup_vocals_path = paths
 
@@ -705,9 +967,52 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
         ai_vocals_path = os.path.join(song_dir, f'{safe_song_name}_{voice_model}_{safe_filename(uvr_model).replace(" ", "")}_p{pitch_change}_i{index_rate}_fr{filter_radius}_rms{rms_mix_rate}_pro{protect}_{f0_method}{"" if f0_method != "mangio-crepe" else f"_{crepe_hop_length}"}.wav')
         ai_cover_path = os.path.join(song_dir, f'{safe_song_name} ({voice_model} Ver).{output_format}')
 
-        if force_reprocess or (vocals_path is not None) or not os.path.exists(ai_vocals_path):
+        # V5 Multi-Singer Duet Timeline OR Single Model Inference
+        used_duet = False
+        if duet_rules and str(duet_rules).strip():
+            try:
+                from multi_singer_duet import run_multi_singer_duet_pipeline
+                avail_mods = [d for d in os.listdir(rvc_models_dir) if os.path.isdir(os.path.join(rvc_models_dir, d))]
+                duet_res = run_multi_singer_duet_pipeline(
+                    voice_change_fn=voice_change,
+                    song_dir=song_dir,
+                    safe_song_name=safe_song_name,
+                    dry_lead_vocal_path=main_vocals_dereverb_path,
+                    base_voice_model=voice_model,
+                    base_pitch_semitones=pitch_change,
+                    duet_rules_str=str(duet_rules).strip(),
+                    f0_method=f0_method,
+                    index_rate=index_rate,
+                    filter_radius=filter_radius,
+                    rms_mix_rate=rms_mix_rate,
+                    protect=protect,
+                    crepe_hop_length=crepe_hop_length,
+                    is_webui=is_webui,
+                    available_models=avail_mods,
+                    progress_cb=lambda m: display_progress(m, 0.58, is_webui, progress),
+                )
+                if duet_res and os.path.exists(duet_res):
+                    import shutil
+                    shutil.copyfile(duet_res, ai_vocals_path)
+                    used_duet = True
+            except Exception as duet_err:
+                print(f"[Duet V5 Hatasi] Tekli modele donuluyor: {duet_err}")
+
+        if not used_duet and (force_reprocess or (vocals_path is not None) or not os.path.exists(ai_vocals_path)):
             display_progress('[~] Converting voice using RVC...', 0.5, is_webui, progress)
             voice_change(voice_model, main_vocals_dereverb_path, ai_vocals_path, pitch_change, f0_method, index_rate, filter_radius, rms_mix_rate, protect, crepe_hop_length, is_webui)
+
+        # V5 Backup Vocal AI Timbre Conversion (optional)
+        backup_to_mix = backup_vocals_path
+        if convert_backup_vocals and backup_vocals_path and os.path.exists(backup_vocals_path) and os.path.getsize(backup_vocals_path) > 10000:
+            display_progress('[~] Converting Backup Vocals to match AI voice timbre...', 0.64, is_webui, progress)
+            try:
+                ai_backup_path = os.path.join(song_dir, f'{safe_song_name}_{voice_model}_backup_ai.wav')
+                voice_change(voice_model, backup_vocals_path, ai_backup_path, pitch_change, f0_method, max(0.25, index_rate * 0.78), filter_radius, rms_mix_rate, protect, crepe_hop_length, is_webui)
+                if os.path.exists(ai_backup_path):
+                    backup_to_mix = ai_backup_path
+            except Exception as bke:
+                print(f"[Backup AI Uyarisi] {bke}")
 
         # Working copy for post-processing chain (Keeps raw ai_vocals_path completely pristine and unpolluted!)
         import shutil
@@ -762,8 +1067,57 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
                 print(f"[Studio EQ Hatasi] {eqe}")
 
         # 5. Stereo Vocal Doubler & Widener
+        # 4b. V5 Unvoiced Consonant Transient Recovery (Crisp Diction)
+        if enable_consonant_recovery and os.path.exists(ai_vocals_working_path):
+            display_progress('[~] Applying V5 Consonant Transient Recovery (Diction Sharpness)...', 0.77, is_webui, progress)
+            try:
+                from vocal_enhancer import apply_consonant_transient_recovery
+                ref_cons = main_vocals_dereverb_path
+                ai_vocals_working_path = apply_consonant_transient_recovery(
+                    ref_cons, ai_vocals_working_path, amount=0.28,
+                    progress_cb=lambda m: display_progress(m, 0.77, is_webui, progress)
+                )
+            except Exception as ce:
+                print(f"[Consonant Recovery Hatasi] {ce}")
+
+        # 4c. V5 Original Vocal Reference Auto-EQ Matching
+        if enable_auto_eq_match and os.path.exists(ai_vocals_working_path):
+            display_progress('[~] Applying V5 Reference Mic & Studio Auto-EQ Matching...', 0.775, is_webui, progress)
+            try:
+                import soundfile as sf
+                from audio_restorer_v5 import apply_spectral_auto_eq_match
+                v_data, v_sr = sf.read(ai_vocals_working_path, dtype='float32')
+                v_matched = apply_spectral_auto_eq_match(main_vocals_dereverb_path, v_data, v_sr, strength=0.60)
+                sf.write(ai_vocals_working_path, v_matched.T if v_matched.ndim > 1 and v_matched.shape[0] == 2 else v_matched, v_sr)
+            except Exception as eqm_e:
+                print(f"[Auto-EQ Match Hatasi] {eqm_e}")
+
+        # 4d. V5 16kHz -> 48kHz Analog Air Exciter & RVC Anti-Buzz
+        if enable_analog_air and os.path.exists(ai_vocals_working_path):
+            display_progress('[~] Applying V5 Hi-Res Analog Air Exciter & Anti-Buzz...', 0.78, is_webui, progress)
+            try:
+                import soundfile as sf
+                from audio_restorer_v5 import apply_analog_air_and_antibuzz_v5
+                v_data, v_sr = sf.read(ai_vocals_working_path, dtype='float32')
+                v_air = apply_analog_air_and_antibuzz_v5(v_data, v_sr, air_amount=0.40, antibuzz=True)
+                sf.write(ai_vocals_working_path, v_air.T if v_air.ndim > 1 and v_air.shape[0] == 2 else v_air, v_sr)
+            except Exception as aire:
+                print(f"[Analog Air Hatasi] {aire}")
+
+        # 5. Stereo Vocal Widener (M/S Reverb-Free OR Legacy Doubler)
+        if enable_ms_stereo and os.path.exists(ai_vocals_working_path):
+            display_progress('[~] Applying V5 Natural M/S Stereo Width (Zero Echo)...', 0.79, is_webui, progress)
+            try:
+                import soundfile as sf
+                from audio_restorer_v5 import apply_ms_stereo_widener_v5
+                v_data, v_sr = sf.read(ai_vocals_working_path, dtype='float32')
+                v_ms = apply_ms_stereo_widener_v5(v_data, v_sr, side_width=0.38)
+                sf.write(ai_vocals_working_path, v_ms.T if v_ms.ndim > 1 and v_ms.shape[0] == 2 else v_ms, v_sr)
+            except Exception as mse:
+                print(f"[M/S Stereo Hatasi] {mse}")
+
         if enable_doubler and os.path.exists(ai_vocals_working_path):
-            display_progress('[~] Applying Stereo Vocal Doubler & Widener...', 0.78, is_webui, progress)
+            display_progress('[~] Applying Stereo Vocal Doubler & Widener...', 0.795, is_webui, progress)
             try:
                 import soundfile as sf
                 from vocal_chain import apply_vocal_doubler_widener
@@ -775,7 +1129,7 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
 
         # 6. AI Backing Vocals & Harmony Generator
         if generate_harmonies and os.path.exists(ai_vocals_working_path):
-            display_progress(f'[~] Generating AI Harmonies ({harmony_mode})...', 0.80, is_webui, progress)
+            display_progress(f'[~] Generating AI Harmonies ({harmony_mode})...', 0.81, is_webui, progress)
             try:
                 import soundfile as sf
                 from harmony_and_pitch_router import generate_backing_harmonies
@@ -785,46 +1139,75 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files=False,
             except Exception as he:
                 print(f"[Harmonies Hatasi] {he}")
 
-        display_progress('[~] Applying audio effects to Vocals...', 0.83, is_webui, progress)
+        display_progress('[~] Applying audio effects to Vocals...', 0.84, is_webui, progress)
         ai_vocals_mixed_path = add_audio_effects(ai_vocals_working_path, reverb_rm_size, reverb_wet, reverb_dry, reverb_damping)
 
-        # 7. Dynamic Sidechain Pocket Ducking (1kHz - 3.5kHz)
+        # Save persistent DAW stems manifest so Mini DAW Mixer & Punch-In can access stems anytime
+        daw_lead_path = os.path.join(song_dir, f"{song_id}_daw_lead.wav")
+        try:
+            import shutil
+            shutil.copyfile(ai_vocals_mixed_path, daw_lead_path)
+            stems_6_map = {}
+            manifest_file = os.path.join(song_dir, 'cache_manifest.json')
+            if os.path.exists(manifest_file):
+                with open(manifest_file, 'r', encoding='utf-8') as mf:
+                    stems_6_map = json.load(mf).get('stems_6_paths', {}) or {}
+            with open(os.path.join(song_dir, 'daw_stems_manifest.json'), 'w', encoding='utf-8') as df:
+                json.dump({
+                    'song_name': safe_song_name,
+                    'voice_model': voice_model,
+                    'lead_vocal': daw_lead_path,
+                    'dry_lead_vocal': main_vocals_dereverb_path,
+                    'raw_ai_vocal': ai_vocals_path,
+                    'backup_vocal': backup_to_mix,
+                    'instrumental': instrumentals_path,
+                    'stems_6': stems_6_map,
+                }, df, indent=2)
+        except Exception:
+            pass
+
+        # 7. Dynamic Sidechain Pocket Ducking (1kHz - 3.5kHz) with Sample-Rate Alignment
         instrumentals_to_mix = instrumentals_path
         if enable_sidechain and instrumentals_path and os.path.exists(instrumentals_path) and os.path.exists(ai_vocals_mixed_path):
             display_progress('[~] Applying Dynamic Sidechain Ducking (1kHz-3.5kHz pocket)...', 0.87, is_webui, progress)
             try:
                 import soundfile as sf
+                import scipy.signal
+                from math import gcd
                 from vocal_chain import apply_sidechain_ducking
                 inst_data, inst_sr = sf.read(instrumentals_path, dtype='float32')
                 voc_data, voc_sr = sf.read(ai_vocals_mixed_path, dtype='float32')
-                if inst_sr == voc_sr:
-                    ducked = apply_sidechain_ducking(inst_data, voc_data, inst_sr)
-                    ducked_path = os.path.join(song_dir, f"{song_id}_inst_sidechained.wav")
-                    sf.write(ducked_path, ducked.T if ducked.ndim > 1 and ducked.shape[0] == 2 else ducked, inst_sr)
-                    instrumentals_to_mix = ducked_path
+                if inst_sr != voc_sr:
+                    g = gcd(inst_sr, voc_sr)
+                    voc_data = scipy.signal.resample_poly(voc_data, inst_sr // g, voc_sr // g, axis=0)
+                ducked = apply_sidechain_ducking(inst_data, voc_data, inst_sr)
+                ducked_path = os.path.join(song_dir, f"{song_id}_inst_sidechained.wav")
+                sf.write(ducked_path, ducked.T if ducked.ndim > 1 and ducked.shape[0] == 2 else ducked, inst_sr)
+                instrumentals_to_mix = ducked_path
             except Exception as sde:
                 print(f"[Sidechain Hatasi] {sde}")
 
-        display_progress('[~] Combining AI Vocals and Instrumentals...', 0.90, is_webui, progress)
-        ai_cover_path = combine_audio([ai_vocals_mixed_path, backup_vocals_path, instrumentals_to_mix], ai_cover_path, main_gain, backup_gain, inst_gain, output_format)
-
-        # 8. Radio-Ready -14 LUFS Mastering & True Peak Limiter
-        if enable_lufs_mastering and os.path.exists(ai_cover_path):
-            display_progress('[~] Applying Broadcast Standard -14 LUFS Mastering & True Peak Limiter...', 0.94, is_webui, progress)
-            try:
-                import soundfile as sf
-                from vocal_chain import apply_lufs_loudness_mastering
-                cov_data, cov_sr = sf.read(ai_cover_path, dtype='float32')
-                mastered = apply_lufs_loudness_mastering(cov_data, cov_sr, target_lufs=-14.0, true_peak_ceiling=-1.0)
-                try:
-                    sf.write(ai_cover_path, mastered.T if mastered.ndim > 1 and mastered.shape[0] == 2 else mastered, cov_sr)
-                except PermissionError:
-                    import time
-                    base, ext = os.path.splitext(ai_cover_path)
-                    ai_cover_path = f"{base}_mastered{ext}"
-                    sf.write(ai_cover_path, mastered.T if mastered.ndim > 1 and mastered.shape[0] == 2 else mastered, cov_sr)
-            except Exception as lfe:
-                print(f"[LUFS Mastering Hatasi] {lfe}")
+        # 8. V5 True 32-Bit Float Mixing + Single-Pass -14 LUFS Mastering & Export (Zero Double Compression!)
+        display_progress('[~] 32-Bit Float Stüdyo Miksaj & -14 LUFS Tek Sefer Mastering Uygulanıyor...', 0.92, is_webui, progress)
+        try:
+            from audio_restorer_v5 import mix_stems_32bit_float_v5
+            stem_specs = [
+                (ai_vocals_mixed_path, main_gain - 4.0),
+                (backup_to_mix, backup_gain - 6.0),
+                (instrumentals_to_mix, inst_gain - 7.0),
+            ]
+            ai_cover_path = mix_stems_32bit_float_v5(
+                stem_specs=stem_specs,
+                output_path=ai_cover_path,
+                output_format=output_format,
+                enable_lufs_mastering=enable_lufs_mastering,
+                target_lufs=-14.0,
+                true_peak_ceiling=-1.0,
+                mp3_bitrate="320k",
+            )
+        except Exception as mix_err:
+            print(f"[32-Bit Mixer Fallback -> PyDub] {mix_err}")
+            ai_cover_path = combine_audio([ai_vocals_mixed_path, backup_to_mix, instrumentals_to_mix], ai_cover_path, main_gain, backup_gain, inst_gain, output_format)
 
         if not keep_files:
             display_progress('[~] Removing intermediate audio files...', 0.97, is_webui, progress)
