@@ -79,3 +79,106 @@ def patch_model_catalog(Separator):
 
         Separator.download_model_files = download_model_files
         Separator._ripleytia_roformer_downloads_patched = True
+
+
+def run_demucs_6stem_py39(
+    input_wav: str,
+    stems_dir: str,
+    models_dir: str,
+    device: str = None,
+    shifts: int = 1,
+    overlap: float = 0.25,
+) -> dict:
+    """
+    Python 3.9-compatible 6-Stem Demucs v4 (htdemucs_6s) runner using
+    audio-separator's bundled uvr_lib_v5.demucs backend directly
+    (avoids demucs_separator.py's Python 3.10 match/case syntax check).
+    Returns dict mapping stem keys ('drums', 'bass', 'guitar', 'piano', 'other') to WAV paths.
+    """
+    import sys
+    from pathlib import Path
+    from math import gcd
+    import numpy as np
+    import torch
+    import scipy.signal
+    import soundfile as sf
+    import audio_separator.separator.uvr_lib_v5 as uvr5
+
+    uvr5_path = os.path.dirname(uvr5.__file__)
+    if uvr5_path not in sys.path:
+        sys.path.insert(0, uvr5_path)
+
+    from audio_separator.separator import Separator
+    from audio_separator.separator.uvr_lib_v5.demucs.apply import apply_model, demucs_segments
+    from audio_separator.separator.uvr_lib_v5.demucs.pretrained import get_model as get_demucs_model
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    os.makedirs(stems_dir, exist_ok=True)
+    os.makedirs(models_dir, exist_ok=True)
+
+    yaml_path = os.path.join(models_dir, "htdemucs_6s.yaml")
+    ckpt_path = os.path.join(models_dir, "5c90dfd2-34c22ccb.th")
+    if not os.path.exists(yaml_path) or not os.path.exists(ckpt_path):
+        sep_dl = Separator(log_level=30, model_file_dir=models_dir)
+        sep_dl.download_model_files("htdemucs_6s.yaml")
+
+    model = get_demucs_model(name="htdemucs_6s", repo=Path(models_dir))
+    model = demucs_segments("Default", model)
+    model.to(device)
+    model.eval()
+
+    mix_np, sr = sf.read(input_wav, dtype="float32")
+    if mix_np.ndim == 1:
+        mix_np = np.stack([mix_np, mix_np], axis=0)
+    else:
+        mix_np = mix_np.T  # (2, N)
+
+    target_sr = int(getattr(model, "samplerate", 44100))
+    if sr != target_sr:
+        g = gcd(target_sr, sr)
+        c0 = scipy.signal.resample_poly(mix_np[0], target_sr // g, sr // g)
+        c1 = scipy.signal.resample_poly(mix_np[1], target_sr // g, sr // g)
+        mix_np = np.stack([c0, c1], axis=0).astype(np.float32)
+
+    mix_t = torch.tensor(mix_np, dtype=torch.float32)
+    ref = mix_t.mean(0)
+    ref_mean = ref.mean()
+    ref_std = ref.std() + 1e-8
+    mix_norm = (mix_t - ref_mean) / ref_std
+
+    with torch.no_grad():
+        sources = apply_model(
+            model=model,
+            mix=mix_norm[None],
+            shifts=shifts,
+            split=True,
+            overlap=overlap,
+            set_progress_bar=None,
+            device=device,
+            progress=False,
+        )[0]
+
+    sources_np = (sources * ref_std + ref_mean).cpu().numpy()
+    source_names = list(getattr(model, "sources", ["drums", "bass", "other", "vocals", "guitar", "piano"]))
+
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    base_name = os.path.splitext(os.path.basename(input_wav))[0]
+    out_map = {}
+    for idx, stem_name in enumerate(source_names):
+        key = stem_name.lower()
+        if key not in ("drums", "bass", "guitar", "piano", "other"):
+            continue
+        out_wav = os.path.join(stems_dir, f"{base_name}_({key})_htdemucs_6s.wav")
+        stem_data = np.ascontiguousarray(sources_np[idx].T.astype(np.float32))
+        peak = float(np.max(np.abs(stem_data)))
+        if peak > 0.999:
+            stem_data *= 0.999 / peak
+        sf.write(out_wav, stem_data, target_sr)
+        out_map[key] = out_wav
+
+    return out_map

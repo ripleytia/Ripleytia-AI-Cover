@@ -486,22 +486,18 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
             progress_cb=lambda msg: display_progress(msg, 0.39, is_webui, progress),
         )
 
-        # Stage 7 (Optional): 6-Stem Demucs v4 Extraction for Mini DAW Mixer
+        # Stage 7 (Optional): 6-Stem Demucs v4 Extraction for Mini DAW Mixer (Python 3.9 native runner)
         if enable_6stem:
             display_progress('[~] [UVR5 Special 4 - 6-Stem] Davul, Bas, Gitar, Piyano ve Yaylılar ayrıştırılıyor...', 0.41, is_webui, progress)
             try:
+                from uvr_model_support import run_demucs_6stem_py39
                 stems_dir = os.path.join(song_output_dir, 'stems_6')
-                os.makedirs(stems_dir, exist_ok=True)
-                sep6 = Separator(log_level=30, output_dir=stems_dir, model_file_dir=uvr5_models_dir)
-                sep6.load_model(model_filename='htdemucs_6s.yaml')
-                res6 = sep6.separate(instrumentals_path)
-                for fn in res6:
-                    low = fn.lower()
-                    fp = os.path.join(stems_dir, fn)
-                    for key in ('drums', 'bass', 'guitar', 'piano', 'other'):
-                        if f'({key})' in low:
-                            stems_6_paths[key] = fp
-                del sep6
+                stems_6_paths = run_demucs_6stem_py39(
+                    input_wav=instrumentals_path,
+                    stems_dir=stems_dir,
+                    models_dir=uvr5_models_dir,
+                )
+                print(f"[+] [6-Stem Demucs] {len(stems_6_paths)} bağımsız enstrüman kanalı hazır!")
                 _clear_cuda()
             except Exception as st6_err:
                 print(f"[6-Stem Demucs Uyarisi] {st6_err}")
