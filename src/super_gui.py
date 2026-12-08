@@ -2735,10 +2735,12 @@ class App(ctk.CTk):
         self.ds_clean_dropdown = ctk.CTkOptionMenu(
             grid_clean,
             values=[
-                "UVR5 Special 2 (Ultra Kalite)",
+                "UVR5 Special 4 (V5 Süper Kalite)",
                 "UVR5 Special 3 (Konsensüs + MelBand)",
+                "UVR5 Special 2 (Ultra Kalite)",
                 "UVR-MDX-NET-Voc_FT (Hızlı MDX)",
-                "Temiz Ses / Vokal (Ayrıştırma Yapma)",
+                "Sadece Yankı & Dip Ses Temizle (Konuşma)",
+                "Temizleme Yapma (Zaten Temiz Kayıt)",
             ],
             variable=self.ds_clean_mode_var,
             width=280,
@@ -2898,7 +2900,14 @@ class App(ctk.CTk):
         self.tr_name_entry.grid(row=0, column=1, sticky="w", padx=10, pady=6)
 
         ctk.CTkLabel(g1, text="Kullanılacak Dataset:", font=("Arial", 13, "bold")).grid(row=0, column=2, sticky="w", padx=15, pady=6)
-        self.tr_ds_dropdown = ctk.CTkOptionMenu(g1, values=["Dataset Bekleniyor..."], width=280, fg_color=PRIMARY_COLOR, button_color=HOVER_COLOR)
+        self.tr_ds_dropdown = ctk.CTkOptionMenu(
+            g1,
+            values=["Dataset Bekleniyor..."],
+            width=280,
+            fg_color=PRIMARY_COLOR,
+            button_color=HOVER_COLOR,
+            command=self._on_tr_dataset_select,
+        )
         self.tr_ds_dropdown.grid(row=0, column=3, sticky="w", padx=5, pady=6)
 
         ctk.CTkButton(g1, text="Gözat", width=65, fg_color="#333", command=self.browse_training_dataset).grid(row=0, column=4, padx=6)
@@ -2969,6 +2978,47 @@ class App(ctk.CTk):
         self.lbl_tr_batch = ctk.CTkLabel(eg, text=str(self.tr_batch_size_var.get()))
         self.lbl_tr_batch.grid(row=1, column=2, sticky="w", padx=5)
         self.tr_batch_size_var.trace_add("write", lambda *a: self.lbl_tr_batch.configure(text=str(self.tr_batch_size_var.get())))
+
+        ctk.CTkCheckBox(eg, text="✅ Eğitimi Bitirince Modeli Otomatik Stüdyoya Kur", variable=self.tr_auto_deploy_var, fg_color=PRIMARY_COLOR).grid(row=2, column=0, columnspan=2, sticky="w", padx=5, pady=6)
+        ctk.CTkCheckBox(eg, text="🧹 Önceki Yarım Eğitim Dosyalarını Temizle (Fresh)", variable=self.tr_cleanup_fresh_var, fg_color=PRIMARY_COLOR).grid(row=2, column=2, columnspan=2, sticky="w", padx=15, pady=6)
+
+        # Pro Architecture Grid (previously empty!)
+        pg = ctk.CTkFrame(tab_pro, fg_color="transparent")
+        pg.pack(fill="x", padx=10, pady=8)
+
+        ctk.CTkLabel(pg, text="Ön Eğitim (Pretrain):").grid(row=0, column=0, sticky="w", padx=5, pady=5)
+        ctk.CTkOptionMenu(pg, values=list(PRETRAIN_MAP.keys()), variable=self.tr_pretrain_var, width=250, fg_color="#2A2A3E", button_color=PRIMARY_COLOR).grid(row=0, column=1, sticky="w", padx=6, pady=5)
+
+        ctk.CTkLabel(pg, text="Örnekleme Hızı:").grid(row=0, column=2, sticky="w", padx=12, pady=5)
+        ctk.CTkOptionMenu(pg, values=["40000", "48000", "32000"], variable=self.tr_sample_rate_var, width=110, fg_color="#2A2A3E", button_color=PRIMARY_COLOR).grid(row=0, column=3, sticky="w", padx=6, pady=5)
+
+        ctk.CTkLabel(pg, text="F0 Metodu:").grid(row=1, column=0, sticky="w", padx=5, pady=5)
+        ctk.CTkOptionMenu(pg, values=["rmvpe", "fcpe", "crepe"], variable=self.tr_f0_method_var, width=140, fg_color="#2A2A3E", button_color=PRIMARY_COLOR).grid(row=1, column=1, sticky="w", padx=6, pady=5)
+
+        ctk.CTkLabel(pg, text="Vocoder / Embedder:").grid(row=1, column=2, sticky="w", padx=12, pady=5)
+        ve_box = ctk.CTkFrame(pg, fg_color="transparent")
+        ve_box.grid(row=1, column=3, sticky="w", padx=6, pady=5)
+        ctk.CTkOptionMenu(ve_box, values=["HiFi-GAN", "RefineGAN"], variable=self.tr_vocoder_var, width=115, fg_color="#2A2A3E").pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(ve_box, values=["contentvec", "japanese-hubert-base", "chinese-hubert-base"], variable=self.tr_embedder_var, width=145, fg_color="#2A2A3E").pack(side="left")
+
+        ctk.CTkLabel(pg, text="Kesim / Normalizasyon:").grid(row=2, column=0, sticky="w", padx=5, pady=5)
+        cn_box = ctk.CTkFrame(pg, fg_color="transparent")
+        cn_box.grid(row=2, column=1, sticky="w", padx=6, pady=5)
+        ctk.CTkOptionMenu(cn_box, values=["Automatic", "Simple", "Skip"], variable=self.tr_cut_mode_var, width=120, fg_color="#2A2A3E").pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(cn_box, values=["post", "none"], variable=self.tr_norm_mode_var, width=85, fg_color="#2A2A3E").pack(side="left")
+
+        ctk.CTkLabel(pg, text="Index Algo / CPU:").grid(row=2, column=2, sticky="w", padx=12, pady=5)
+        ic_box = ctk.CTkFrame(pg, fg_color="transparent")
+        ic_box.grid(row=2, column=3, sticky="w", padx=6, pady=5)
+        ctk.CTkOptionMenu(ic_box, values=["Auto", "Faiss", "KMeans"], variable=self.tr_index_algo_var, width=105, fg_color="#2A2A3E").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(ic_box, textvariable=self.tr_cpu_cores_var, width=55).pack(side="left")
+
+        p_chk = ctk.CTkFrame(tab_pro, fg_color="transparent")
+        p_chk.pack(fill="x", padx=12, pady=(2, 8))
+        ctk.CTkCheckBox(p_chk, text="Save Only Latest", variable=self.tr_save_only_latest_var).pack(side="left", padx=6)
+        ctk.CTkCheckBox(p_chk, text="Save Every Weights", variable=self.tr_save_every_weights_var).pack(side="left", padx=6)
+        ctk.CTkCheckBox(p_chk, text="GPU Önbellekle (VRAM Yüksekse)", variable=self.tr_cache_gpu_var).pack(side="left", padx=6)
+        ctk.CTkCheckBox(p_chk, text="Checkpointing (Az VRAM)", variable=self.tr_checkpointing_var).pack(side="left", padx=6)
 
         # Action Cards
         action_card = ctk.CTkFrame(self.train_view_frame, fg_color="#181824", corner_radius=10)
@@ -3115,26 +3165,52 @@ class App(ctk.CTk):
             return
 
         self.btn_build_dataset.configure(state="disabled", text="⏳ Dataset Hazırlanıyor... Lütfen Bekleyin")
+        local_files_copy = list(self.ds_local_files)
 
         def _worker():
             try:
                 res = build_automatic_dataset(
-                    name=name,
-                    local_files=self.ds_local_files,
+                    dataset_name=name,
+                    local_files=local_files_copy,
                     youtube_urls=yt_links,
                     clean_mode=self.ds_clean_mode_var.get(),
                     remove_backups=self.ds_remove_backups_var.get(),
                     apply_dereverb=self.ds_apply_dereverb_var.get(),
-                    sample_rate=int(self.ds_sample_rate_var.get()),
-                    silence_db=self.ds_silence_db_var.get(),
-                    max_duration_minutes=self.ds_max_minutes_var.get(),
-                    progress_callback=print,
+                    target_sr=int(self.ds_sample_rate_var.get()),
+                    silence_top_db=self.ds_silence_db_var.get(),
+                    max_duration_minutes=float(self.ds_max_minutes_var.get()),
+                    progress_cb=print,
                 )
-                print(f"[Dataset Builder] Dataset tamamlandı: {res['clean_dataset_dir']}")
+                local_ds_dir = res.get("local_dataset_dir", "")
+                print(f"[Dataset Builder] Dataset tamamlandı: {local_ds_dir}")
+                summary_txt = (
+                    f"✅ Tamamlandı: {res['dataset_name']} | Net Temiz Vokal: {res['clean_duration_str']} "
+                    f"({res['segment_count']} parça) | Önerilen Epoch: {res['recommended_epochs']}"
+                )
+
+                def _after_ds():
+                    self.lbl_ds_summary.configure(text=summary_txt, text_color="#00E676")
+                    self.refresh_datasets_dropdown()
+                    if self.ds_auto_send_train_var.get():
+                        self.tr_model_name_var.set(res["dataset_name"])
+                        self.tr_dataset_path_var.set(local_ds_dir)
+                        self.tr_ds_dropdown.set(os.path.basename(local_ds_dir))
+                        self.tr_total_epoch_var.set(int(res["recommended_epochs"]))
+                        self.tr_save_every_var.set(int(res["recommended_save_every"]))
+                        if str(res["sample_rate"]) in ("48000", "40000", "32000"):
+                            self.tr_sample_rate_var.set(str(res["sample_rate"]))
+                        print(f"[Otomasyon] Dataset '{res['dataset_name']}' eğitim sekmesine aktarıldı (Epoch: {res['recommended_epochs']}).")
+                        if self.ds_auto_start_train_var.get():
+                            self.switch_studio_mode("train")
+                            self.start_voice_training(run_preprocess=True, run_extract=True, run_index=True, run_train=True)
+
+                self.dispatch_to_ui(_after_ds)
                 send_windows_notification("Ripleytia AI Studio", f"'{name}' dataseti başarıyla hazırlandı! 📦")
-                self.dispatch_to_ui(self.refresh_datasets_dropdown)
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 print(f"[Dataset Hatası] {e}")
+                self.dispatch_to_ui(lambda err=str(e): self.lbl_ds_summary.configure(text=f"❌ Hata: {err}", text_color="#FF5252"))
             finally:
                 self.dispatch_to_ui(lambda: self.btn_build_dataset.configure(state="normal", text="🚀 TAM OTOMATİK DATASETİ HAZIRLA VE TEMİZLE"))
 
@@ -3152,14 +3228,41 @@ class App(ctk.CTk):
             self.tr_batch_size_var.set(cfg["batch_size"])
             self.tr_total_epoch_var.set(cfg["total_epoch"])
             self.tr_save_every_var.set(cfg["save_every_epoch"])
+            self.tr_cut_mode_var.set(cfg["cut_preprocess"])
+            self.tr_chunk_len_var.set(cfg["chunk_len"])
+            self.tr_overlap_len_var.set(cfg["overlap_len"])
+            self.tr_norm_mode_var.set(cfg["normalization_mode"])
+            self.tr_process_fx_var.set(cfg["process_effects"])
+            self.tr_noise_red_var.set(cfg["noise_reduction"])
+            self.tr_include_mutes_var.set(cfg["include_mutes"])
+            self.tr_index_algo_var.set(cfg["index_algorithm"])
+            self.tr_save_only_latest_var.set(cfg["save_only_latest"])
+            self.tr_save_every_weights_var.set(cfg["save_every_weights"])
+            self.tr_cache_gpu_var.set(cfg["cache_data_in_gpu"])
+            self.tr_checkpointing_var.set(cfg["checkpointing"])
             print(f"[Preset] '{preset_name}' ayarları uygulandı!")
+
+    def _on_tr_dataset_select(self, choice: str):
+        ds = get_available_datasets()
+        for full_p in ds:
+            if os.path.basename(full_p) == choice:
+                self.tr_dataset_path_var.set(full_p)
+                print(f"[Dataset Seçimi] Aktif dataset: {full_p}")
+                return
 
     def refresh_datasets_dropdown(self):
         ds = get_available_datasets()
         if ds:
-            self.tr_ds_dropdown.configure(values=[os.path.basename(d) for d in ds])
-            self.tr_dataset_path_var.set(ds[0])
-            self.tr_ds_dropdown.set(os.path.basename(ds[0]))
+            names = [os.path.basename(d) for d in ds]
+            self.tr_ds_dropdown.configure(values=names)
+            current = self.tr_dataset_path_var.get()
+            if current in ds:
+                self.tr_ds_dropdown.set(os.path.basename(current))
+            else:
+                self.tr_dataset_path_var.set(ds[0])
+                self.tr_ds_dropdown.set(names[0])
+        else:
+            self.tr_ds_dropdown.configure(values=["Dataset Bulunamadı"])
 
     def browse_training_dataset(self):
         d = filedialog.askdirectory(initialdir=DATASETS_ROOT)
@@ -3173,19 +3276,32 @@ class App(ctk.CTk):
             ds = get_available_datasets()
             target = ds[0] if ds else ""
         if not target:
+            print("[Smart Epoch] Analiz edilecek dataset klasörü bulunamadı.")
             return
-        rec = calculate_recommended_epochs(target)
-        self.tr_total_epoch_var.set(rec)
-        print(f"[Smart Epoch] '{os.path.basename(target)}' için ideal epoch hesaplandı: {rec}")
+        try:
+            report = inspect_dataset_directory(target)
+            dur_sec = float(report.get("total_duration_sec", 0.0))
+            if dur_sec <= 0:
+                print(f"[Smart Epoch] '{os.path.basename(target)}' içinde ses dosyası bulunamadı.")
+                return
+            preset_key = self.tr_preset_var.get().split("(")[0].strip()
+            advice = calculate_recommended_epochs(dur_sec, preset=preset_key)
+            rec = int(advice["recommended_epochs"])
+            save_ev = int(advice["save_every_epoch"])
+            self.tr_total_epoch_var.set(rec)
+            self.tr_save_every_var.set(save_ev)
+            print(f"[Smart Epoch] '{os.path.basename(target)}' ({report['duration_str']}, {report['grade']}) -> İdeal Epoch: {rec} (Kaydetme: {save_ev}) | {advice['note']}")
+        except Exception as e:
+            print(f"[Smart Epoch Hatası] {e}")
 
     def start_voice_training(self, run_preprocess=True, run_extract=True, run_index=True, run_train=True):
         mname = self.tr_model_name_var.get().strip()
-        dpath = self.tr_dataset_path_var.get()
-        if not mname or not dpath:
-            print("[Hata] Model adı veya dataset eksik.")
+        dpath = self.tr_dataset_path_var.get().strip()
+        if not mname or not dpath or not os.path.exists(dpath):
+            print(f"[Hata] Geçerli bir model adı veya dataset klasörü bulunamadı: '{dpath}'")
             return
 
-        self.btn_oneclick_train.configure(state="disabled", text="⏳ Model Eğitiliyor...")
+        self.btn_oneclick_train.configure(state="disabled", text="⏳ Model Eğitiliyor... Konsolu Takip Edin")
 
         def _worker():
             try:
@@ -3193,24 +3309,49 @@ class App(ctk.CTk):
                     model_name=mname,
                     dataset_path=dpath,
                     sample_rate=int(self.tr_sample_rate_var.get()),
-                    total_epoch=self.tr_total_epoch_var.get(),
-                    batch_size=self.tr_batch_size_var.get(),
-                    save_every_epoch=self.tr_save_every_var.get(),
-                    progress_cb=print
+                    vocoder=self.tr_vocoder_var.get(),
+                    f0_method=self.tr_f0_method_var.get(),
+                    embedder_model=self.tr_embedder_var.get(),
+                    pretrain_type=self.tr_pretrain_var.get(),
+                    batch_size=int(self.tr_batch_size_var.get()),
+                    total_epoch=int(self.tr_total_epoch_var.get()),
+                    save_every_epoch=int(self.tr_save_every_var.get()),
+                    cut_preprocess=self.tr_cut_mode_var.get(),
+                    chunk_len=float(self.tr_chunk_len_var.get()),
+                    overlap_len=float(self.tr_overlap_len_var.get()),
+                    normalization_mode=self.tr_norm_mode_var.get(),
+                    process_effects=bool(self.tr_process_fx_var.get()),
+                    noise_reduction=bool(self.tr_noise_red_var.get()),
+                    include_mutes=int(self.tr_include_mutes_var.get()),
+                    index_algorithm=self.tr_index_algo_var.get(),
+                    save_only_latest=bool(self.tr_save_only_latest_var.get()),
+                    save_every_weights=bool(self.tr_save_every_weights_var.get()),
+                    cache_data_in_gpu=bool(self.tr_cache_gpu_var.get()),
+                    checkpointing=bool(self.tr_checkpointing_var.get()),
+                    cleanup_fresh=bool(self.tr_cleanup_fresh_var.get()),
+                    cpu_cores=int(self.tr_cpu_cores_var.get()),
+                    run_preprocess=run_preprocess,
+                    run_extract=run_extract,
+                    run_index=run_index,
+                    run_train=run_train,
+                    auto_deploy_to_studio=bool(self.tr_auto_deploy_var.get()),
+                    progress_cb=print,
                 )
                 print(f"[Eğitim] Model eğitimi tamamlandı: {res['model_name']}")
                 send_windows_notification("Ripleytia AI Studio", f"'{mname}' ses modeli eğitimi tamamlandı! 🎙️")
                 self.dispatch_to_ui(self.refresh_models)
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 print(f"[Eğitim Hatası] {e}")
             finally:
-                self.dispatch_to_ui(lambda: self.btn_oneclick_train.configure(state="normal", text="🚀 TEK TIKLA TAM OTOMATİK SES MODELİ EĞİT"))
+                self.dispatch_to_ui(lambda: self.btn_oneclick_train.configure(state="normal", text="🚀 TEK TIKLA TAM OTOMATİK SES MODELİ EĞİT (Ön İşle + Eğit + Stüdyoya Kur)"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def stop_voice_training(self):
-        stop_active_training()
-        print("[Eğitim] Durdurma sinyali gönderildi.")
+        mname = self.tr_model_name_var.get().strip() or "Yeni_Ses_Modelim"
+        stop_active_training(model_name=mname, progress_cb=print)
 
     def update_texts(self):
         self.title(translations[self.lang]["title"])

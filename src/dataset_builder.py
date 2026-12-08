@@ -140,6 +140,28 @@ def download_youtube_audios(urls: list, raw_dir: str, progress_cb=None) -> list:
     downloaded_files = []
     ytdlp_base_cmd = get_modern_ytdlp_cmd()
 
+    # Expand any playlist URLs via youtube_searcher
+    expanded_urls = []
+    try:
+        from youtube_searcher import is_playlist_url, get_playlist_videos
+        for u in urls:
+            u = u.strip()
+            if not u:
+                continue
+            if is_playlist_url(u):
+                if progress_cb:
+                    progress_cb(f"[YouTube Playlist] Liste çözülüyor: {u}")
+                vids = get_playlist_videos(u, max_videos=30)
+                for v in vids:
+                    if v.get("url"):
+                        expanded_urls.append(v["url"])
+            else:
+                expanded_urls.append(u)
+    except Exception:
+        expanded_urls = [u.strip() for u in urls if u and u.strip()]
+
+    urls = expanded_urls
+
     for idx, url in enumerate(urls, 1):
         url = url.strip()
         if not url:
@@ -225,15 +247,90 @@ def isolate_clean_vocals(
     """
     Isolates vocals from background music, strips backing harmonies/crowd noise, and removes reverb.
     """
-    if clean_mode == "Temizleme Yapma (Zaten Temiz Kayıt)":
+    if "yapma" in clean_mode.lower() or "temizleme" in clean_mode.lower():
         return input_wav
+
+    # Guard against short clips (< 12.5s): Roformer MDXC chunk_size can be up to 485100 samples (11s)
+    orig_frames = None
+    try:
+        info_in = sf.info(input_wav)
+        min_req_frames = int(info_in.samplerate * 12.5)
+        if info_in.frames < min_req_frames:
+            orig_frames = info_in.frames
+            y_pad, sr_pad = sf.read(input_wav, dtype="float32")
+            pad_len = min_req_frames - len(y_pad)
+            if y_pad.ndim == 1:
+                y_pad = np.pad(y_pad, (0, pad_len))
+            else:
+                y_pad = np.pad(y_pad, ((0, pad_len), (0, 0)))
+            padded_path = os.path.join(work_dir, "_padded_input.wav")
+            sf.write(padded_path, y_pad, sr_pad)
+            input_wav = padded_path
+    except Exception:
+        orig_frames = None
 
     Separator = _ensure_mdxc_patched()
     current_audio = input_wav
+    stage1_master_vocal = None
+
+    def _clear_cuda():
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     # Step 1: Vocal Separation from Background Music / Noise
-    if clean_mode in ("UVR5 Special 2 (Ultra Kalite)", "UVR5 Special (Hızlı Roformer)"):
-        if clean_mode == "UVR5 Special 2 (Ultra Kalite)":
+    if "Special 4" in clean_mode or "Special 3" in clean_mode:
+        if progress_cb:
+            progress_cb("   -> [1/3] BS-Roformer 1297 (SDR 12.97) ile ana vokal ayrıştırılıyor...")
+        sep1 = Separator(
+            log_level=30,
+            output_dir=work_dir,
+            model_file_dir=UVR5_MODELS_DIR,
+            output_single_stem="Vocals",
+            mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
+        )
+        sep1.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+        res1 = sep1.separate(current_audio)
+        voc_files = [os.path.join(work_dir, f) for f in res1 if "vocals" in f.lower()]
+        bs_vocal = voc_files[0] if voc_files else current_audio
+        del sep1
+        _clear_cuda()
+
+        # Complementary MelBand Roformer (Becruily / InstVoc Duality) for STFT spectral ensemble
+        if progress_cb:
+            progress_cb("   -> [1b/3] Mel-Band Roformer (Becruily) ile çapraz vokal referansı alınıyor...")
+        sep1b = Separator(
+            log_level=30,
+            output_dir=work_dir,
+            model_file_dir=UVR5_MODELS_DIR,
+            output_single_stem="Vocals",
+            mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
+        )
+        sep1b.load_model(model_filename="mel_band_roformer_vocals_becruily.ckpt")
+        res1b = sep1b.separate(current_audio)
+        voc_b = [os.path.join(work_dir, f) for f in res1b if "vocals" in f.lower()]
+        del sep1b
+        _clear_cuda()
+
+        if voc_b and bs_vocal != current_audio:
+            try:
+                from vocal_shield import compute_multi_model_spectral_ensemble
+                ens_out = os.path.join(work_dir, f"{os.path.splitext(os.path.basename(input_wav))[0]}_ds_ens.wav")
+                current_audio = compute_multi_model_spectral_ensemble([bs_vocal, voc_b[0]], ens_out, mode="vocal", progress_cb=progress_cb)
+            except Exception:
+                current_audio = voc_b[0]
+        elif voc_b:
+            current_audio = voc_b[0]
+        else:
+            current_audio = bs_vocal
+        stage1_master_vocal = current_audio
+
+    elif "Special 2" in clean_mode or "Roformer" in clean_mode:
+        if "Special 2" in clean_mode:
             if progress_cb:
                 progress_cb("   -> [1/3] Mel-Band Roformer (Becruily) ile arka plan müziği ve gürültü ayrıştırılıyor...")
             sep1 = Separator(
@@ -245,12 +342,12 @@ def isolate_clean_vocals(
             )
             sep1.load_model(model_filename="mel_band_roformer_vocals_becruily.ckpt")
             res1 = sep1.separate(current_audio)
-            voc_files = [os.path.join(work_dir, f) for f in res1 if "Vocals" in f]
+            voc_files = [os.path.join(work_dir, f) for f in res1 if "vocals" in f.lower()]
             if voc_files:
                 current_audio = voc_files[0]
             stage1_master_vocal = current_audio
             del sep1
-            gc.collect()
+            _clear_cuda()
         else:
             if progress_cb:
                 progress_cb("   -> [1/3] BS-Roformer (Viperx 1297) ile arka plan müziği ayrıştırılıyor...")
@@ -263,54 +360,75 @@ def isolate_clean_vocals(
             )
             sep1.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
             res1 = sep1.separate(current_audio)
-            voc_files = [os.path.join(work_dir, f) for f in res1 if "Vocals" in f]
+            voc_files = [os.path.join(work_dir, f) for f in res1 if "vocals" in f.lower()]
             if voc_files:
                 current_audio = voc_files[0]
+            stage1_master_vocal = current_audio
             del sep1
-            gc.collect()
+            _clear_cuda()
 
-        # Step 2: Lead Vocal Isolation (Karaoke Model) to strip backing vocals / other speakers
-        if remove_backups:
-            if progress_cb:
-                progress_cb("   -> [2/3] Mel-Band Roformer Karaoke (Aufr33-Viperx) ile geri vokaller/diğer sesler temizleniyor...")
-            sep2 = Separator(
-                log_level=30,
-                output_dir=work_dir,
-                model_file_dir=UVR5_MODELS_DIR,
-                output_single_stem="Vocals",
-                mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
-            )
-            sep2.load_model(model_filename="mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt")
-            res2 = sep2.separate(current_audio)
-            lead_files = [os.path.join(work_dir, f) for f in res2 if "_(Vocals)_mel_band_roformer_karaoke" in f or "Vocals" in f]
-            if lead_files:
-                current_audio = lead_files[0]
-            del sep2
-            gc.collect()
+    elif "Voc_FT" in clean_mode or "MDX" in clean_mode:
+        if progress_cb:
+            progress_cb("   -> [1/3] UVR-MDX-NET-Voc_FT ile hızlı arka plan müziği ayrıştırılıyor...")
+        sep_mdx = Separator(
+            log_level=30,
+            output_dir=work_dir,
+            model_file_dir=UVR5_MODELS_DIR,
+            output_single_stem="Vocals",
+        )
+        sep_mdx.load_model(model_filename="UVR-MDX-NET-Voc_FT.onnx")
+        res_mdx = sep_mdx.separate(current_audio)
+        voc_files = [os.path.join(work_dir, f) for f in res_mdx if "vocals" in f.lower()]
+        if voc_files:
+            current_audio = voc_files[0]
+        stage1_master_vocal = current_audio
+        del sep_mdx
+        _clear_cuda()
+
+    # Step 2: Lead Vocal Isolation (Karaoke Model) to strip backing vocals / other speakers
+    if remove_backups and "Konuşma" not in clean_mode:
+        if progress_cb:
+            progress_cb("   -> [2/3] Mel-Band Roformer Karaoke (Aufr33-Viperx) ile geri vokaller/diğer sesler temizleniyor...")
+        sep2 = Separator(
+            log_level=30,
+            output_dir=work_dir,
+            model_file_dir=UVR5_MODELS_DIR,
+            output_single_stem="Vocals",
+            mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
+        )
+        sep2.load_model(model_filename="mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt")
+        res2 = sep2.separate(current_audio)
+        lead_files = [os.path.join(work_dir, f) for f in res2 if "_(vocals)_mel_band_roformer_karaoke" in f.lower() or "(vocals)" in f.lower()]
+        if lead_files:
+            current_audio = lead_files[0]
+        del sep2
+        _clear_cuda()
 
     # Step 3: De-Reverb (Anvuew Mel-Band Roformer SDR 19.17)
-    if apply_dereverb or clean_mode == "Sadece Yankı & Dip Ses Temizle (Konuşma)":
+    if apply_dereverb or "Konuşma" in clean_mode:
         if progress_cb:
             progress_cb("   -> [3/3] Anvuew Mel-Band Roformer De-Reverb (SDR 19.17) ile oda yankısı siliniyor...")
         sep3 = Separator(
             log_level=30,
             output_dir=work_dir,
             model_file_dir=UVR5_MODELS_DIR,
-            output_single_stem="Vocals",
+            output_single_stem="noreverb",
             mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 2, "override_model_segment_size": False},
         )
         sep3.load_model(model_filename="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt")
+        sep3.model_instance.primary_stem_name = "noreverb"
+        sep3.model_instance.secondary_stem_name = "reverb"
         res3 = sep3.separate(current_audio)
-        dereverb_files = [os.path.join(work_dir, f) for f in res3 if "dereverb_mel_band_roformer" in f or "Vocals" in f]
+        dereverb_files = [os.path.join(work_dir, f) for f in res3 if "(noreverb)" in f.lower() or "dereverb_mel_band_roformer" in f.lower()]
         if dereverb_files:
             current_audio = dereverb_files[0]
         del sep3
-        gc.collect()
+        _clear_cuda()
 
-    # Step 4: Intelligent Vocal Rescue Shield
-    if clean_mode == "UVR5 Special 2 (Ultra Kalite)" and 'stage1_master_vocal' in locals() and stage1_master_vocal and os.path.exists(stage1_master_vocal) and current_audio != stage1_master_vocal:
+    # Step 4: Intelligent Vocal Rescue Shield V3 (STFT Spectral)
+    if stage1_master_vocal and os.path.exists(stage1_master_vocal) and current_audio != stage1_master_vocal:
         if progress_cb:
-            progress_cb("   -> [Kalkan] Akıllı Vokal Kurtarma Kalkanı uygulanıyor (yutulan heceler ve dinamikler taranıyor)...")
+            progress_cb("   -> [Kalkan] Akıllı Vokal Kurtarma Kalkanı (STFT) uygulanıyor (yutulan heceler korunuyor)...")
         try:
             from vocal_shield import apply_vocal_rescue_shield
             current_audio = apply_vocal_rescue_shield(
@@ -321,6 +439,14 @@ def isolate_clean_vocals(
         except Exception as shield_err:
             if progress_cb:
                 progress_cb(f"   [Kalkan Uyarısı] {shield_err}")
+
+    if orig_frames is not None and os.path.exists(current_audio):
+        try:
+            y_fin, sr_fin = sf.read(current_audio, dtype="float32")
+            if len(y_fin) > orig_frames:
+                sf.write(current_audio, y_fin[:orig_frames], sr_fin)
+        except Exception:
+            pass
 
     return current_audio
 

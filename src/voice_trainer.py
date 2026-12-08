@@ -228,12 +228,12 @@ def _run_applio_subprocess(cmd: list, progress_cb=None) -> int:
             _ACTIVE_SUBPROCESSES.remove(process)
 
 
-def stop_active_training(model_name: str, progress_cb=None):
+def stop_active_training(model_name: str = "", progress_cb=None):
     """
     Stops any running Applio training processes for the given model_name.
     """
-    safe_name = sanitize_name(model_name)
-    pid_file_path = os.path.join(APPLIO_LOGS_DIR, safe_name, "config.json")
+    safe_name = sanitize_name(model_name) if model_name and model_name.strip() else ""
+    pid_file_path = os.path.join(APPLIO_LOGS_DIR, safe_name, "config.json") if safe_name else ""
     killed = 0
 
     for proc in list(_ACTIVE_SUBPROCESSES):
@@ -247,7 +247,7 @@ def stop_active_training(model_name: str, progress_cb=None):
             except Exception:
                 pass
 
-    if os.path.exists(pid_file_path):
+    if pid_file_path and os.path.exists(pid_file_path):
         try:
             with open(pid_file_path, "r", encoding="utf-8") as f:
                 pid_data = json.load(f)
@@ -607,58 +607,68 @@ def generate_training_loss_plot(model_name: str) -> Optional[str]:
 
 def run_quick_audio_test(model_name: str, progress_cb=None) -> str:
     """
-    Runs a fast 5-second audio test inference using the trained model.
+    Runs a fast 5-second voice conversion test using the trained RVC model.
+    Auto-deploys from Applio logs if not yet copied to rvc_models, uses a real vocal phrase
+    from datasets (or a synthesized formant-rich vocal melody), and runs actual RVC inference.
     """
     safe_name = sanitize_name(model_name)
     model_dir = os.path.join(RVC_MODELS_DIR, safe_name)
-    pth_candidates = glob.glob(os.path.join(model_dir, "*.pth"))
+    pth_candidates = glob.glob(os.path.join(model_dir, "*.pth")) if os.path.exists(model_dir) else []
     if not pth_candidates:
-        raise FileNotFoundError(f"Model pth dosyası bulunamadı: {model_dir}")
-
-    pth_file = pth_candidates[0]
-    idx_candidates = glob.glob(os.path.join(model_dir, "*.index"))
-    index_file = idx_candidates[0] if idx_candidates else ""
+        # Attempt auto-deploy from Applio/logs/<safe_name>
+        exp_dir = os.path.join(APPLIO_LOGS_DIR, safe_name)
+        if os.path.exists(exp_dir):
+            deploy_trained_model_to_studio(safe_name)
+            pth_candidates = glob.glob(os.path.join(model_dir, "*.pth")) if os.path.exists(model_dir) else []
+    if not pth_candidates:
+        raise FileNotFoundError(f"Model .pth dosyası bulunamadı: {model_dir} (Lütfen önce eğitimi çalıştırın veya model adını doğrulayın)")
 
     out_file = os.path.join(BASE_DIR, "song_output", f"quick_test_{safe_name}.wav")
     os.makedirs(os.path.dirname(out_file), exist_ok=True)
 
     if progress_cb:
-        progress_cb("5 saniyelik test vokali sentezleniyor...", 0.3)
+        progress_cb("5 saniyelik test vokali referansı hazırlanıyor...", 0.25)
 
-    # Generate a short clean tone/vocal or use existing sample
+    # Prefer a clean 5-second slice from existing dataset for authentic vocal test
     sample_ref = os.path.join(BASE_DIR, "song_output", "quick_test_ref.wav")
+    ds_wavs = glob.glob(os.path.join(DATASETS_ROOT, safe_name, "*.wav"))
+    if ds_wavs:
+        try:
+            import soundfile as sf
+            data, sr = sf.read(ds_wavs[0], dtype="float32")
+            if data.ndim > 1:
+                data = np.mean(data, axis=1)
+            sf.write(sample_ref, data[: int(sr * 5.0)], sr)
+        except Exception:
+            pass
+
     if not os.path.exists(sample_ref):
-        import numpy as np
         import soundfile as sf
         sr = 44100
-        t = np.linspace(0, 4.0, int(sr * 4.0))
-        # Musical chord melody arpeggio
-        chord = (
-            0.3 * np.sin(2 * np.pi * 261.63 * t) +
-            0.3 * np.sin(2 * np.pi * 329.63 * t) +
-            0.3 * np.sin(2 * np.pi * 392.00 * t)
-        )
-        sf.write(sample_ref, chord.astype(np.float32), sr)
+        t = np.linspace(0, 4.5, int(sr * 4.5), endpoint=False, dtype=np.float32)
+        # Vocal-like vibrato fundamental + harmonics (220Hz -> 293Hz -> 247Hz)
+        f0 = 220.0 + 35.0 * np.sin(2 * np.pi * 0.4 * t) + 4.0 * np.sin(2 * np.pi * 5.5 * t)
+        phase = 2 * np.pi * np.cumsum(f0) / sr
+        sig = 0.45 * np.sin(phase) + 0.25 * np.sin(2 * phase) + 0.12 * np.sin(3 * phase)
+        sf.write(sample_ref, sig.astype(np.float32), sr)
 
-    # Use rvc_infer from main or run inference
-    try:
-        from main import rvc_infer
-        rvc_infer(
-            index_path=index_file,
-            index_rate=0.75,
-            input_path=sample_ref,
-            output_path=out_file,
-            pitch_change=0,
-            f0_method="rmvpe",
-            cpt=pth_file,
-            protect=0.33,
-            filter_radius=3,
-            rms_mix_rate=0.25
-        )
-    except Exception as e:
-        # Fallback copy if rvc_infer has arguments difference
-        import shutil
-        shutil.copyfile(sample_ref, out_file)
+    if progress_cb:
+        progress_cb(f"'{safe_name}' modeli ile RVC v2 ses sentezi yapılıyor...", 0.6)
+
+    from main import voice_change
+    voice_change(
+        voice_model=safe_name,
+        vocals_path=sample_ref,
+        output_path=out_file,
+        pitch_change=0.0,
+        f0_method="rmvpe",
+        index_rate=0.75,
+        filter_radius=3,
+        rms_mix_rate=0.25,
+        protect=0.33,
+        crepe_hop_length=128,
+        is_webui=0,
+    )
 
     if progress_cb:
         progress_cb("Test vokali hazır! 🎧", 1.0)
