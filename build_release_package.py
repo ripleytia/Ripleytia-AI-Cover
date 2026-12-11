@@ -13,7 +13,7 @@ if os.path.exists(CORE_ZIP):
     os.remove(CORE_ZIP)
 
 # Items to include in core.zip
-include_dirs = ["src", "assets", "configs"]
+include_dirs = ["src", "assets"]
 include_files = [
     "requirements.txt",
     "logo.ico",
@@ -76,13 +76,13 @@ setup_exe = os.path.join(DIST_DIR, "Setup.exe")
 print(f"   [OK] Setup.exe basariyla derlendi! Boyut: {os.path.getsize(setup_exe) / (1024*1024):.2f} MB")
 
 print(">>> [3/4] Release Zip paketi olusturuluyor...")
-RELEASE_ZIP_NAME = "Ripleytia_AI_Sound_Studio_V3.5_Setup.zip"
+RELEASE_ZIP_NAME = "Ripleytia_AI_Sound_Studio_V5.0_Setup.zip"
 RELEASE_ZIP_PATH = os.path.join(DIST_DIR, RELEASE_ZIP_NAME)
 if os.path.exists(RELEASE_ZIP_PATH):
     os.remove(RELEASE_ZIP_PATH)
 
 readme_txt = """================================================================================
-  RIPLEYTIA AI SOUND STUDIO V3.5 - SETUP & KURULUM KILAVUZU
+  RIPLEYTIA AI SOUND STUDIO V5.0 (MASTER STUDIO EDITION) - KURULUM KILAVUZU
 ================================================================================
 
 1. KURULUM:
@@ -92,10 +92,16 @@ readme_txt = """================================================================
    - Kurulum sihirbazi gerekli ortami, Python bagimliliklarini ve modelleri
      otomatik olarak kuracaktir.
 
-2. MASAUSTU KISAYOLU:
+2. V5.0 ONE CIKAN OZELLIKLERI:
+   - UVR5 Special 5 (BS-Roformer Revive3e + Unwa Big Beta 6X + Becruily + MDX23C + HTDemucs_ft)
+   - Mid-Side (M/S) Stereo De-Bleed & Adaptif Cift De-Reverb + Uclu Karaoke Konsensüsü
+   - Canli Mikser (6-Stem Demucs Mini DAW) & Video Studyo (NVENC + Oynatici)
+   - 3 Asamali Akilli Onbellekli Otomatik Dataset Hazirlayici & RVC v2 Pro Egitim Studyosu
+   - 32-Bit Float Miksaj & -14 LUFS Yayin Standardi Mastering
+
+3. MASAUSTU KISAYOLU:
    - Kurulum bittiginde masaustunuze "Ripleytia AI Studio" logosuyla
      otomatik kisayol eklenecektir.
-   - Bu kisayola cift tiklayarak uygulamayi tek tikla acabilirsiniz!
 
 Yenilikler ve Destek:
 https://github.com/ripleytia/Ripleytia-AI-Cover

@@ -5,6 +5,7 @@ import gc
 import json
 import time
 import shutil
+import hashlib
 import subprocess
 import unicodedata
 import numpy as np
@@ -15,12 +16,57 @@ from pedalboard import Pedalboard, HighpassFilter, Compressor, NoiseGate
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATASETS_ROOT = os.path.join(BASE_DIR, "datasets")
+DATASET_CACHE_ROOT = os.path.join(DATASETS_ROOT, "_cache")
 APPLIO_DIR = r"F:\Yapay_Zeka_Uygulamalari\Applio"
 APPLIO_DATASETS_DIR = os.path.join(APPLIO_DIR, "assets", "datasets")
 MDXNET_MODELS_DIR = os.path.join(BASE_DIR, "mdxnet_models")
 UVR5_MODELS_DIR = MDXNET_MODELS_DIR
 
 os.makedirs(DATASETS_ROOT, exist_ok=True)
+os.makedirs(DATASET_CACHE_ROOT, exist_ok=True)
+
+
+def compute_source_fingerprint(file_path: str) -> str:
+    """
+    Computes a fast, deterministic content fingerprint for an audio/video file
+    (file size + start/middle/end 1 MB slices) so identical recordings reuse UVR5 caches
+    even across different dataset names or copied paths.
+    """
+    h = hashlib.sha1()
+    sz = os.path.getsize(file_path)
+    h.update(str(sz).encode("ascii"))
+    chunk = 1024 * 1024  # 1 MB
+    with open(file_path, "rb") as f:
+        h.update(f.read(chunk))
+        if sz > chunk * 2:
+            f.seek(max(0, (sz // 2) - (chunk // 2)))
+            h.update(f.read(chunk))
+        if sz > chunk:
+            f.seek(max(0, sz - chunk))
+            h.update(f.read(chunk))
+    return h.hexdigest()[:16]
+
+
+def _cache_is_valid_audio(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) <= 1024:
+            return False
+        info = sf.info(path)
+        return info.frames > 0
+    except Exception:
+        return False
+
+
+def _save_to_cache(src_wav: str, cache_dst: str) -> str:
+    if not _cache_is_valid_audio(src_wav):
+        return src_wav
+    os.makedirs(os.path.dirname(cache_dst), exist_ok=True)
+    tmp_dst = cache_dst + ".tmp.wav"
+    shutil.copy2(src_wav, tmp_dst)
+    os.replace(tmp_dst, cache_dst)
+    return cache_dst
 
 
 def sanitize_name(name: str) -> str:
@@ -132,11 +178,14 @@ def get_modern_ytdlp_cmd() -> list:
     return [sys.executable, "-m", "yt_dlp"]
 
 
-def download_youtube_audios(urls: list, raw_dir: str, progress_cb=None) -> list:
+def download_youtube_audios(urls: list, raw_dir: str, progress_cb=None, force_reprocess: bool = False) -> list:
     """
-    Downloads one or multiple YouTube URLs into raw_dir as WAV files using modern yt-dlp (2026+).
+    Downloads one or multiple YouTube URLs into raw_dir as WAV files using modern yt-dlp (2026+),
+    reusing cached downloads unless force_reprocess=True.
     """
     os.makedirs(raw_dir, exist_ok=True)
+    yt_cache_dir = os.path.join(DATASET_CACHE_ROOT, "youtube")
+    os.makedirs(yt_cache_dir, exist_ok=True)
     downloaded_files = []
     ytdlp_base_cmd = get_modern_ytdlp_cmd()
 
@@ -166,6 +215,17 @@ def download_youtube_audios(urls: list, raw_dir: str, progress_cb=None) -> list:
         url = url.strip()
         if not url:
             continue
+
+        url_key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+        yt_cache_file = os.path.join(yt_cache_dir, f"yt_{url_key}.wav")
+        if not force_reprocess and _cache_is_valid_audio(yt_cache_file):
+            cached_copy = os.path.join(raw_dir, f"yt_{idx:02d}_{url_key}.wav")
+            shutil.copy2(yt_cache_file, cached_copy)
+            downloaded_files.append(cached_copy)
+            if progress_cb:
+                progress_cb(f"[YouTube {idx}/{len(urls)}] ⚡ Önbellekten alındı (indirme atlandı): {url}")
+            continue
+
         if progress_cb:
             progress_cb(f"[YouTube {idx}/{len(urls)}] İndiriliyor: {url}")
 
@@ -200,6 +260,10 @@ def download_youtube_audios(urls: list, raw_dir: str, progress_cb=None) -> list:
 
             if found_wav and os.path.exists(found_wav):
                 downloaded_files.append(found_wav)
+                try:
+                    _save_to_cache(found_wav, yt_cache_file)
+                except Exception:
+                    pass
                 if progress_cb:
                     progress_cb(f"[YouTube {idx}/{len(urls)}] Başarıyla indirildi: {os.path.basename(found_wav)}")
             else:
@@ -236,6 +300,13 @@ def convert_to_stereo_wav(input_path: str, out_wav_path: str, target_sr: int = 4
     return out_wav_path
 
 
+def get_stage3_cache_path(cache_dir: str, clean_mode: str, remove_backups: bool, apply_dereverb: bool) -> str:
+    mode_slug = sanitize_name(clean_mode).lower()
+    eff_karaoke = bool(remove_backups and "Konuşma" not in clean_mode)
+    eff_dereverb = bool(apply_dereverb or "Konuşma" in clean_mode)
+    return os.path.join(cache_dir, mode_slug, f"stage3_b{int(eff_karaoke)}_r{int(eff_dereverb)}.wav")
+
+
 def isolate_clean_vocals(
     input_wav: str,
     work_dir: str,
@@ -243,12 +314,33 @@ def isolate_clean_vocals(
     remove_backups: bool = True,
     apply_dereverb: bool = True,
     progress_cb=None,
+    cache_dir: str = None,
+    force_reprocess: bool = False,
 ) -> str:
     """
     Isolates vocals from background music, strips backing harmonies/crowd noise, and removes reverb.
+    Uses a 3-stage disk cache inside cache_dir (Stage 1: vocal separation, Stage 2: karaoke,
+    Stage 3: dereverb + shield) unless force_reprocess=True.
     """
     if "yapma" in clean_mode.lower() or "temizleme" in clean_mode.lower():
         return input_wav
+
+    mode_slug = sanitize_name(clean_mode).lower()
+    mode_cache_dir = os.path.join(cache_dir, mode_slug) if cache_dir else None
+    eff_karaoke = bool(remove_backups and "Konuşma" not in clean_mode)
+    eff_dereverb = bool(apply_dereverb or "Konuşma" in clean_mode)
+    stage3_cache = (
+        get_stage3_cache_path(cache_dir, clean_mode, remove_backups, apply_dereverb)
+        if cache_dir
+        else None
+    )
+
+    if stage3_cache and not force_reprocess and _cache_is_valid_audio(stage3_cache):
+        if progress_cb:
+            progress_cb(
+                f"   -> [Önbellek Tam İsabet] '{clean_mode}' (Geri Vokal={'Açık' if eff_karaoke else 'Kapalı'}, Yankı Sil={'Açık' if eff_dereverb else 'Kapalı'}) ayrılmış vokal önbellekten alındı!"
+            )
+        return stage3_cache
 
     # Guard against short clips (< 12.5s): Roformer MDXC chunk_size can be up to 485100 samples (11s)
     orig_frames = None
@@ -269,7 +361,13 @@ def isolate_clean_vocals(
     except Exception:
         orig_frames = None
 
-    Separator = _ensure_mdxc_patched()
+    Separator = None
+    def _get_separator():
+        nonlocal Separator
+        if Separator is None:
+            Separator = _ensure_mdxc_patched()
+        return Separator
+
     current_audio = input_wav
     stage1_master_vocal = None
 
@@ -283,10 +381,80 @@ def isolate_clean_vocals(
             pass
 
     # Step 1: Vocal Separation from Background Music / Noise
-    if "Special 4" in clean_mode or "Special 3" in clean_mode:
+    stage1_cache = os.path.join(mode_cache_dir, "stage1_vocal.wav") if mode_cache_dir else None
+    if "Konuşma" not in clean_mode and stage1_cache and not force_reprocess and _cache_is_valid_audio(stage1_cache):
+        if progress_cb:
+            progress_cb(f"   -> [Önbellek 1/3] '{clean_mode}' ana vokal ayrımı önbellekten alındı (UVR atlandı)!")
+        current_audio = stage1_cache
+        stage1_master_vocal = stage1_cache
+    elif "Special 5" in clean_mode:
+        Sep = _get_separator()
+        ds_voc_candidates = []
+        s5_ro = {"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False}
+
+        if progress_cb:
+            progress_cb("   -> [Special 5 - 1a/3] BS-Roformer Revive3e ile bleedless ana vokal ayrıştırılıyor...")
+        sep1a = Sep(log_level=30, output_dir=work_dir, model_file_dir=UVR5_MODELS_DIR, output_single_stem="Vocals", mdxc_params=s5_ro)
+        try:
+            sep1a.load_model(model_filename="bs_roformer_revive3e.ckpt")
+        except Exception:
+            sep1a.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+        res1a = sep1a.separate(current_audio)
+        va = [os.path.join(work_dir, f) for f in res1a if "(vocals)" in f.lower()]
+        if va:
+            ds_voc_candidates.append(va[0])
+        del sep1a
+        _clear_cuda()
+
+        if progress_cb:
+            progress_cb("   -> [Special 5 - 1b/3] Unwa Big Beta 6X (Fullness) çalıştırılıyor...")
+        sep1b = Sep(log_level=30, output_dir=work_dir, model_file_dir=UVR5_MODELS_DIR, output_single_stem="Vocals", mdxc_params=s5_ro)
+        try:
+            sep1b.load_model(model_filename="big_beta6x.ckpt")
+        except Exception:
+            sep1b.load_model(model_filename="melband_roformer_instvox_duality_v2.ckpt")
+        res1b = sep1b.separate(current_audio)
+        vb = [os.path.join(work_dir, f) for f in res1b if "(vocals)" in f.lower()]
+        if vb:
+            ds_voc_candidates.append(vb[0])
+        del sep1b
+        _clear_cuda()
+
+        if progress_cb:
+            progress_cb("   -> [Special 5 - 1c/3] Mel-Band Roformer (Becruily) çapraz vokal alınıyor...")
+        try:
+            sep1c = Sep(log_level=30, output_dir=work_dir, model_file_dir=UVR5_MODELS_DIR, output_single_stem="Vocals", mdxc_params=s5_ro)
+            sep1c.load_model(model_filename="mel_band_roformer_vocals_becruily.ckpt")
+            res1c = sep1c.separate(current_audio)
+            vc = [os.path.join(work_dir, f) for f in res1c if "(vocals)" in f.lower()]
+            if vc:
+                ds_voc_candidates.append(vc[0])
+            del sep1c
+            _clear_cuda()
+        except Exception:
+            pass
+
+        if len(ds_voc_candidates) >= 2:
+            try:
+                from vocal_shield import compute_multi_model_spectral_ensemble
+                ens_out = os.path.join(work_dir, f"{os.path.splitext(os.path.basename(input_wav))[0]}_ds_s5_ens.wav")
+                current_audio = compute_multi_model_spectral_ensemble(ds_voc_candidates, ens_out, mode="vocal", progress_cb=progress_cb)
+            except Exception:
+                current_audio = ds_voc_candidates[0]
+        elif ds_voc_candidates:
+            current_audio = ds_voc_candidates[0]
+        stage1_master_vocal = current_audio
+        if stage1_cache and stage1_master_vocal != input_wav:
+            try:
+                _save_to_cache(stage1_master_vocal, stage1_cache)
+            except Exception:
+                pass
+
+    elif "Special 4" in clean_mode or "Special 3" in clean_mode:
+        Sep = _get_separator()
         if progress_cb:
             progress_cb("   -> [1/3] BS-Roformer 1297 (SDR 12.97) ile ana vokal ayrıştırılıyor...")
-        sep1 = Separator(
+        sep1 = Sep(
             log_level=30,
             output_dir=work_dir,
             model_file_dir=UVR5_MODELS_DIR,
@@ -303,7 +471,7 @@ def isolate_clean_vocals(
         # Complementary MelBand Roformer (Becruily / InstVoc Duality) for STFT spectral ensemble
         if progress_cb:
             progress_cb("   -> [1b/3] Mel-Band Roformer (Becruily) ile çapraz vokal referansı alınıyor...")
-        sep1b = Separator(
+        sep1b = Sep(
             log_level=30,
             output_dir=work_dir,
             model_file_dir=UVR5_MODELS_DIR,
@@ -328,12 +496,18 @@ def isolate_clean_vocals(
         else:
             current_audio = bs_vocal
         stage1_master_vocal = current_audio
+        if stage1_cache and stage1_master_vocal != input_wav:
+            try:
+                _save_to_cache(stage1_master_vocal, stage1_cache)
+            except Exception:
+                pass
 
     elif "Special 2" in clean_mode or "Roformer" in clean_mode:
+        Sep = _get_separator()
         if "Special 2" in clean_mode:
             if progress_cb:
                 progress_cb("   -> [1/3] Mel-Band Roformer (Becruily) ile arka plan müziği ve gürültü ayrıştırılıyor...")
-            sep1 = Separator(
+            sep1 = Sep(
                 log_level=30,
                 output_dir=work_dir,
                 model_file_dir=UVR5_MODELS_DIR,
@@ -351,7 +525,7 @@ def isolate_clean_vocals(
         else:
             if progress_cb:
                 progress_cb("   -> [1/3] BS-Roformer (Viperx 1297) ile arka plan müziği ayrıştırılıyor...")
-            sep1 = Separator(
+            sep1 = Sep(
                 log_level=30,
                 output_dir=work_dir,
                 model_file_dir=UVR5_MODELS_DIR,
@@ -366,11 +540,17 @@ def isolate_clean_vocals(
             stage1_master_vocal = current_audio
             del sep1
             _clear_cuda()
+        if stage1_cache and stage1_master_vocal and stage1_master_vocal != input_wav:
+            try:
+                _save_to_cache(stage1_master_vocal, stage1_cache)
+            except Exception:
+                pass
 
     elif "Voc_FT" in clean_mode or "MDX" in clean_mode:
+        Sep = _get_separator()
         if progress_cb:
             progress_cb("   -> [1/3] UVR-MDX-NET-Voc_FT ile hızlı arka plan müziği ayrıştırılıyor...")
-        sep_mdx = Separator(
+        sep_mdx = Sep(
             log_level=30,
             output_dir=work_dir,
             model_file_dir=UVR5_MODELS_DIR,
@@ -384,31 +564,83 @@ def isolate_clean_vocals(
         stage1_master_vocal = current_audio
         del sep_mdx
         _clear_cuda()
+        if stage1_cache and stage1_master_vocal and stage1_master_vocal != input_wav:
+            try:
+                _save_to_cache(stage1_master_vocal, stage1_cache)
+            except Exception:
+                pass
 
     # Step 2: Lead Vocal Isolation (Karaoke Model) to strip backing vocals / other speakers
-    if remove_backups and "Konuşma" not in clean_mode:
-        if progress_cb:
-            progress_cb("   -> [2/3] Mel-Band Roformer Karaoke (Aufr33-Viperx) ile geri vokaller/diğer sesler temizleniyor...")
-        sep2 = Separator(
-            log_level=30,
-            output_dir=work_dir,
-            model_file_dir=UVR5_MODELS_DIR,
-            output_single_stem="Vocals",
-            mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
-        )
-        sep2.load_model(model_filename="mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt")
-        res2 = sep2.separate(current_audio)
-        lead_files = [os.path.join(work_dir, f) for f in res2 if "_(vocals)_mel_band_roformer_karaoke" in f.lower() or "(vocals)" in f.lower()]
-        if lead_files:
-            current_audio = lead_files[0]
-        del sep2
-        _clear_cuda()
+    if eff_karaoke:
+        stage2_cache = os.path.join(mode_cache_dir, "stage2_karaoke.wav") if mode_cache_dir else None
+        if stage2_cache and not force_reprocess and _cache_is_valid_audio(stage2_cache):
+            if progress_cb:
+                progress_cb("   -> [Önbellek 2/3] Karaoke (geri vokal / diğer konuşmacı temizliği) önbellekten alındı!")
+            current_audio = stage2_cache
+        else:
+            Sep = _get_separator()
+            if "Special 5" in clean_mode:
+                if progress_cb:
+                    progress_cb("   -> [Special 5 - 2/3] Çift Karaoke Konsensüsü (Aufr33-Viperx + Gabox) çalışıyor...")
+                ds_k_leads = []
+                for k_fn in (
+                    "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+                    "mel_band_roformer_karaoke_gabox.ckpt",
+                ):
+                    try:
+                        sep_k = Sep(
+                            log_level=30,
+                            output_dir=work_dir,
+                            model_file_dir=UVR5_MODELS_DIR,
+                            output_single_stem="Vocals",
+                            mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
+                        )
+                        sep_k.load_model(model_filename=k_fn)
+                        res_k = sep_k.separate(current_audio)
+                        kf = [os.path.join(work_dir, f) for f in res_k if "(vocals)" in f.lower()]
+                        if kf:
+                            ds_k_leads.append(kf[0])
+                        del sep_k
+                        _clear_cuda()
+                    except Exception:
+                        pass
+                if len(ds_k_leads) >= 2:
+                    from vocal_shield import fuse_karaoke_consensus_v5
+                    k_lead_out = os.path.join(work_dir, "_ds_s5_lead_karaoke.wav")
+                    k_back_out = os.path.join(work_dir, "_ds_s5_back_karaoke.wav")
+                    current_audio, _ = fuse_karaoke_consensus_v5(ds_k_leads, current_audio, k_lead_out, k_back_out, progress_cb=progress_cb)
+                elif ds_k_leads:
+                    current_audio = ds_k_leads[0]
+            else:
+                if progress_cb:
+                    progress_cb("   -> [2/3] Mel-Band Roformer Karaoke (Aufr33-Viperx) ile geri vokaller/diğer sesler temizleniyor...")
+                sep2 = Sep(
+                    log_level=30,
+                    output_dir=work_dir,
+                    model_file_dir=UVR5_MODELS_DIR,
+                    output_single_stem="Vocals",
+                    mdxc_params={"segment_size": 256, "batch_size": 1, "overlap": 4, "override_model_segment_size": False},
+                )
+                sep2.load_model(model_filename="mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt")
+                res2 = sep2.separate(current_audio)
+                lead_files = [os.path.join(work_dir, f) for f in res2 if "_(vocals)_mel_band_roformer_karaoke" in f.lower() or "(vocals)" in f.lower()]
+                if lead_files:
+                    current_audio = lead_files[0]
+                del sep2
+                _clear_cuda()
+
+            if stage2_cache and current_audio != input_wav:
+                try:
+                    _save_to_cache(current_audio, stage2_cache)
+                except Exception:
+                    pass
 
     # Step 3: De-Reverb (Anvuew Mel-Band Roformer SDR 19.17)
-    if apply_dereverb or "Konuşma" in clean_mode:
+    if eff_dereverb:
+        Sep = _get_separator()
         if progress_cb:
             progress_cb("   -> [3/3] Anvuew Mel-Band Roformer De-Reverb (SDR 19.17) ile oda yankısı siliniyor...")
-        sep3 = Separator(
+        sep3 = Sep(
             log_level=30,
             output_dir=work_dir,
             model_file_dir=UVR5_MODELS_DIR,
@@ -431,9 +663,11 @@ def isolate_clean_vocals(
             progress_cb("   -> [Kalkan] Akıllı Vokal Kurtarma Kalkanı (STFT) uygulanıyor (yutulan heceler korunuyor)...")
         try:
             from vocal_shield import apply_vocal_rescue_shield
+            shield_out = os.path.join(work_dir, "_shielded_vocal.wav")
             current_audio = apply_vocal_rescue_shield(
                 ref_path=stage1_master_vocal,
                 proc_path=current_audio,
+                output_path=shield_out,
                 progress_cb=progress_cb
             )
         except Exception as shield_err:
@@ -444,7 +678,15 @@ def isolate_clean_vocals(
         try:
             y_fin, sr_fin = sf.read(current_audio, dtype="float32")
             if len(y_fin) > orig_frames:
-                sf.write(current_audio, y_fin[:orig_frames], sr_fin)
+                trimmed_out = os.path.join(work_dir, "_final_unpadded.wav")
+                sf.write(trimmed_out, y_fin[:orig_frames], sr_fin)
+                current_audio = trimmed_out
+        except Exception:
+            pass
+
+    if stage3_cache and _cache_is_valid_audio(current_audio):
+        try:
+            _save_to_cache(current_audio, stage3_cache)
         except Exception:
             pass
 
@@ -455,7 +697,7 @@ def polish_and_trim_vocal(
     wav_path: str,
     target_sr: int = 48000,
     silence_top_db: int = 35,
-    min_segment_sec: float = 1.0,
+    min_segment_sec: float = 0.5,
     apply_highpass: bool = True,
     apply_normalization: bool = True,
 ) -> tuple:
@@ -529,8 +771,10 @@ def build_automatic_dataset(
     apply_dereverb: bool = True,
     target_sr: int = 48000,
     silence_top_db: int = 35,
+    min_segment_sec: float = 0.5,
     max_duration_minutes: float = 0.0,  # 0 = unlimited
     export_mode: str = "Hem Birleştirilmiş Master Hem Parçalı (Önerilen)",
+    force_reprocess: bool = False,
     progress_cb=None,
 ) -> dict:
     """
@@ -585,7 +829,7 @@ def build_automatic_dataset(
 
     # 1. Download YouTube links if provided
     if youtube_urls:
-        yt_files = download_youtube_audios(youtube_urls, raw_dir, progress_cb=progress_cb)
+        yt_files = download_youtube_audios(youtube_urls, raw_dir, progress_cb=progress_cb, force_reprocess=force_reprocess)
         all_input_sources.extend(yt_files)
 
     if not all_input_sources:
@@ -606,29 +850,43 @@ def build_automatic_dataset(
         file_work_dir = os.path.join(work_dir, f"src_{idx:03d}")
         os.makedirs(file_work_dir, exist_ok=True)
 
-        # Convert source to standard stereo WAV
-        std_wav = os.path.join(file_work_dir, f"source_{idx:03d}.wav")
-        convert_to_stereo_wav(src_path, std_wav, target_sr=44100)
-
-        # Isolate vocals
-        clean_vocal_wav = isolate_clean_vocals(
-            input_wav=std_wav,
-            work_dir=file_work_dir,
-            clean_mode=clean_mode,
-            remove_backups=remove_backups,
-            apply_dereverb=apply_dereverb,
-            progress_cb=progress_cb,
+        src_fp = compute_source_fingerprint(src_path)
+        src_cache_dir = os.path.join(DATASET_CACHE_ROOT, src_fp)
+        skip_uvr = "yapma" in clean_mode.lower() or "temizleme" in clean_mode.lower()
+        cached_final = None if (skip_uvr or force_reprocess) else get_stage3_cache_path(
+            src_cache_dir, clean_mode, remove_backups, apply_dereverb
         )
+
+        if cached_final and _cache_is_valid_audio(cached_final):
+            if progress_cb:
+                progress_cb(f"   -> [Önbellek] '{clean_mode}' temizlenmiş vokal önbellekten alındı (dönüştürme & UVR5 atlandı)!")
+            clean_vocal_wav = cached_final
+        else:
+            # Convert source to standard stereo WAV
+            std_wav = os.path.join(file_work_dir, f"source_{idx:03d}.wav")
+            convert_to_stereo_wav(src_path, std_wav, target_sr=44100)
+
+            # Isolate vocals (with staged caching inside src_cache_dir)
+            clean_vocal_wav = isolate_clean_vocals(
+                input_wav=std_wav,
+                work_dir=file_work_dir,
+                clean_mode=clean_mode,
+                remove_backups=remove_backups,
+                apply_dereverb=apply_dereverb,
+                progress_cb=progress_cb,
+                cache_dir=src_cache_dir,
+                force_reprocess=force_reprocess,
+            )
 
         # Trim silence, highpass & normalize
         if progress_cb:
-            progress_cb(f"   -> Sessizlikler kesiliyor, 75Hz Highpass ve ses seviyesi dengeleme (Normalization) uygulanıyor...")
+            progress_cb(f"   -> Sessizlikler kesiliyor ({silence_top_db} dB, min {min_segment_sec} sn), 75Hz Highpass ve ses seviyesi dengeleme uygulanıyor...")
 
         concat_audio, raw_dur, clean_dur, segs = polish_and_trim_vocal(
             wav_path=clean_vocal_wav,
             target_sr=target_sr,
             silence_top_db=silence_top_db,
-            min_segment_sec=1.0,
+            min_segment_sec=min_segment_sec,
             apply_highpass=True,
             apply_normalization=True,
         )

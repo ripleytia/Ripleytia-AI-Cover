@@ -50,7 +50,7 @@ class RipleytiaInstallerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Ripleytia AI Sound Studio V3.5 - Kurulum Sihirbazı")
+        self.title("Ripleytia AI Sound Studio V5.0 - Kurulum Sihirbazı")
         self.geometry("740x620")
         self.resizable(False, False)
         self.configure(fg_color=BG_COLOR)
@@ -88,7 +88,7 @@ class RipleytiaInstallerApp(ctk.CTk):
 
         title_lbl = ctk.CTkLabel(
             self.header_frame,
-            text="✨ Ripleytia AI Sound Studio V3.5",
+            text="✨ Ripleytia AI Sound Studio V5.0 (Master Studio Edition)",
             font=("Arial", 22, "bold"),
             text_color=TEXT_WHITE,
         )
@@ -96,7 +96,7 @@ class RipleytiaInstallerApp(ctk.CTk):
 
         sub_lbl = ctk.CTkLabel(
             self.header_frame,
-            text="AI Cover Motoru | Otomatik Dataset Hazırlayıcı | Profesyonel RVC Modelleme | UVR5 Special 2",
+            text="UVR5 Special 5 (BS-Roformer Revive3e + Big Beta 6X) | Mini DAW | Video Stüdyo | RVC v2 Eğitim",
             font=("Arial", 12),
             text_color=TEXT_MUTED,
         )
@@ -274,7 +274,7 @@ class RipleytiaInstallerApp(ctk.CTk):
     def _run_install_worker(self, target_dir):
         try:
             self.log("=" * 60)
-            self.log(">>> RIPLEYTIA AI SOUND STUDIO V3.5 KURULUMU BASLATILIYOR...")
+            self.log(">>> RIPLEYTIA AI SOUND STUDIO V5.0 KURULUMU BASLATILIYOR...")
             self.log(f">>> Hedef Dizin: {target_dir}")
             self.log("=" * 60)
 
@@ -299,7 +299,7 @@ class RipleytiaInstallerApp(ctk.CTk):
                 # If running from repo directly, copy application files
                 src_repo = os.path.dirname(os.path.abspath(__file__))
                 self.log("   -> Uygulama kaynak dosyaları doğrudan kopyalanıyor...")
-                items_to_copy = ["src", "assets", "configs", "requirements.txt", "logo.ico", "logo.jpg", "README.md", "Start-SuperGUI.bat"]
+                items_to_copy = ["src", "assets", "requirements.txt", "logo.ico", "logo.jpg", "README.md", "LICENSE", "Start-SuperGUI.bat"]
                 for item in items_to_copy:
                     src_p = os.path.join(src_repo, item)
                     dst_p = os.path.join(target_dir, item)
@@ -384,7 +384,7 @@ class RipleytiaInstallerApp(ctk.CTk):
             launcher_bat = os.path.join(target_dir, "Ripleytia_AI_Studio.bat")
             bat_content = f"""@echo off
 cd /d "%~dp0"
-title Ripleytia AI Sound Studio
+title Ripleytia AI Sound Studio V5.0
 if exist venv\\Scripts\\activate.bat (
     call venv\\Scripts\\activate.bat
     start "" pythonw src\\super_gui.py

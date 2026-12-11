@@ -18,7 +18,7 @@ import numpy as np
 # Ensure src is in python path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from main import song_cover_pipeline
+from main import song_cover_pipeline, get_audio_paths, get_hash, get_youtube_video_id
 from youtube_searcher import (
     search_youtube,
     download_youtube_audio,
@@ -32,6 +32,7 @@ from dataset_builder import (
     format_duration,
     sanitize_name,
     DATASETS_ROOT,
+    DATASET_CACHE_ROOT,
     APPLIO_DATASETS_DIR,
 )
 from voice_trainer import (
@@ -464,7 +465,7 @@ class App(ctk.CTk):
 
         # --- Cover Variables ---
         self.model_var = ctk.StringVar()
-        self.pipeline_var = ctk.StringVar(value="UVR5 Special 4")
+        self.pipeline_var = ctk.StringVar(value="UVR5 Special 5")
         self.song_input_var = ctk.StringVar()
         self.output_dir_var = ctk.StringVar(value=output_dir)
         self.pitch_var = tk.DoubleVar(value=0.0)
@@ -561,6 +562,7 @@ class App(ctk.CTk):
         self.ds_max_minutes_var = tk.IntVar(value=0)
         self.ds_auto_send_train_var = ctk.BooleanVar(value=True)
         self.ds_auto_start_train_var = ctk.BooleanVar(value=False)
+        self.ds_force_reprocess_var = ctk.BooleanVar(value=False)
 
         # --- Voice Training Variables ---
         self.tr_model_name_var = ctk.StringVar(value="Yeni_Ses_Modelim")
@@ -613,7 +615,7 @@ class App(ctk.CTk):
         self.header_title.pack(anchor="w")
         self.header_subtitle = ctk.CTkLabel(
             title_col,
-            text="Cover (Special 4)  •  Canlı Mikser (DAW)  •  Video Stüdyo  •  Toplu Kuyruk  •  Vokal Lab  •  Dataset  •  Eğitim",
+            text="Cover (Special 5)  •  Canlı Mikser (DAW)  •  Video Stüdyo  •  Toplu Kuyruk  •  Vokal Lab  •  Dataset  •  Eğitim",
             font=("Arial", 11),
             text_color="#AAA",
         )
@@ -929,6 +931,7 @@ class App(ctk.CTk):
         self.lbl_pipeline_select.pack(pady=5)
 
         self.pipelines = [
+            "UVR5 Special 5",
             "UVR5 Special 4",
             "UVR5 Special 3",
             "UVR5 Special 2",
@@ -1465,7 +1468,7 @@ class App(ctk.CTk):
         # 4. Section: V5.0 Ultra Ses Ayırıcı (Special 4) & Hi-Res Ses Kalitesi
         sec4_frame = ctk.CTkFrame(mast_scroll, fg_color="#12121A", corner_radius=8, border_color="#00E676", border_width=1)
         sec4_frame.pack(fill="x", padx=5, pady=5)
-        ctk.CTkLabel(sec4_frame, text="🚀 Kategori 4: V5.0 Ultra Ses Ayırıcı (Special 4), Hi-Res Ses Kalitesi, Düet & Punch-In", font=("Arial", 12, "bold"), text_color="#00E676").pack(anchor="w", padx=10, pady=(6, 4))
+        ctk.CTkLabel(sec4_frame, text="🚀 Kategori 4: V5.0 Ultra Ses Ayırıcı (Special 5), Hi-Res Ses Kalitesi, Düet & Punch-In", font=("Arial", 12, "bold"), text_color="#00E676").pack(anchor="w", padx=10, pady=(6, 4))
 
         v5_row1 = ctk.CTkFrame(sec4_frame, fg_color="transparent")
         v5_row1.pack(fill="x", padx=10, pady=3)
@@ -1644,7 +1647,7 @@ class App(ctk.CTk):
     def apply_v5_preset(self, choice: str):
         self.v5_preset_var.set(choice)
         if "Akustik" in choice:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(False)
             self.enable_tta_var.set(True)
             self.enable_6stem_var.set(True)
@@ -1660,7 +1663,7 @@ class App(ctk.CTk):
             self.protect_var.set(0.28)
             self.f0_method_var.set("rmvpe")
         elif "Konser" in choice:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(True)
             self.enable_tta_var.set(False)
             self.enable_6stem_var.set(False)
@@ -1675,7 +1678,7 @@ class App(ctk.CTk):
             self.reverb_wet_var.set(0.10)
             self.f0_method_var.set("ensemble_consensus")
         elif "Rock" in choice:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(False)
             self.enable_tta_var.set(True)
             self.enable_6stem_var.set(True)
@@ -1689,7 +1692,7 @@ class App(ctk.CTk):
             self.protect_var.set(0.38)
             self.f0_method_var.set("ensemble_consensus")
         elif "Rap" in choice:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(False)
             self.enable_tta_var.set(False)
             self.enable_6stem_var.set(False)
@@ -1704,7 +1707,7 @@ class App(ctk.CTk):
             self.protect_var.set(0.45)
             self.f0_method_var.set("fcpe")
         elif "Pop" in choice:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(False)
             self.enable_tta_var.set(False)
             self.enable_6stem_var.set(False)
@@ -1718,7 +1721,7 @@ class App(ctk.CTk):
             self.reverb_wet_var.set(0.22)
             self.f0_method_var.set("rmvpe")
         else:
-            self.pipeline_var.set("UVR5 Special 4")
+            self.pipeline_var.set("UVR5 Special 5")
             self.enable_crowd_removal_var.set(False)
             self.enable_tta_var.set(False)
             self.enable_pre_restore_var.set(True)
@@ -1849,16 +1852,16 @@ class App(ctk.CTk):
 
     def _refresh_cache_badge(self):
         try:
-            st = scan_output_cache(output_dir)
+            st = scan_output_cache(output_dir, extra_cache_dirs=[DATASET_CACHE_ROOT])
             if hasattr(self, "btn_clean_cache"):
                 self.btn_clean_cache.configure(text=f"🧹 Önbellek Temizle ({format_bytes(st['cache_bytes'])})")
         except Exception:
             pass
 
     def clean_cache_gui(self):
-        res = clean_intermediate_cache(output_dir, keep_manifests=False)
+        res = clean_intermediate_cache(output_dir, keep_manifests=False, extra_cache_dirs=[DATASET_CACHE_ROOT])
         freed = format_bytes(res["removed_bytes"])
-        print(f"[Önbellek Temizleyici V5] {res['removed_files']} geçici WAV dosyası silindi! Açılan alan: {freed} (Nihai MP3/WAV/FLAC kapaklar korundu ✅)")
+        print(f"[Önbellek Temizleyici V5] {res['removed_files']} geçici WAV/önbellek dosyası silindi! Açılan alan: {freed} (Nihai kapaklar & bitmiş datasetler korundu ✅)")
         self._refresh_cache_badge()
 
     # =========================================================================
@@ -2735,6 +2738,7 @@ class App(ctk.CTk):
         self.ds_clean_dropdown = ctk.CTkOptionMenu(
             grid_clean,
             values=[
+                "UVR5 Special 5 (Ultra Master AI)",
                 "UVR5 Special 4 (V5 Süper Kalite)",
                 "UVR5 Special 3 (Konsensüs + MelBand)",
                 "UVR5 Special 2 (Ultra Kalite)",
@@ -2824,6 +2828,14 @@ class App(ctk.CTk):
             variable=self.ds_auto_start_train_var,
             fg_color="#E67E22",
             hover_color="#D35400",
+            font=("Arial", 13, "bold"),
+        ).pack(anchor="w", padx=15, pady=(2, 5))
+        ctk.CTkCheckBox(
+            chain_frame,
+            text="🔄 Sıfırdan Dataset Hazırla (Önbelleği Yoksay)",
+            variable=self.ds_force_reprocess_var,
+            fg_color="#E53935",
+            hover_color="#C62828",
             font=("Arial", 13, "bold"),
         ).pack(anchor="w", padx=15, pady=(2, 10))
 
@@ -3179,6 +3191,7 @@ class App(ctk.CTk):
                     target_sr=int(self.ds_sample_rate_var.get()),
                     silence_top_db=self.ds_silence_db_var.get(),
                     max_duration_minutes=float(self.ds_max_minutes_var.get()),
+                    force_reprocess=bool(self.ds_force_reprocess_var.get()),
                     progress_cb=print,
                 )
                 local_ds_dir = res.get("local_dataset_dir", "")
@@ -3205,6 +3218,7 @@ class App(ctk.CTk):
                             self.start_voice_training(run_preprocess=True, run_extract=True, run_index=True, run_train=True)
 
                 self.dispatch_to_ui(_after_ds)
+                self.dispatch_to_ui(self._refresh_cache_badge)
                 send_windows_notification("Ripleytia AI Studio", f"'{name}' dataseti başarıyla hazırlandı! 📦")
             except Exception as e:
                 import traceback
@@ -3531,7 +3545,42 @@ class App(ctk.CTk):
         print(f"[Model] '{mname}' başarıyla stüdyoya eklendi!")
 
     def check_file_cache(self, *args):
-        pass
+        base_txt = translations[self.lang]["force_reprocess"]
+        song = self.song_input_var.get().strip()
+        if not song or not hasattr(self, "cb_force_reprocess"):
+            return
+        uvr_m = self.pipeline_var.get()
+
+        def _probe():
+            try:
+                if song.startswith("http"):
+                    sid = get_youtube_video_id(song)
+                elif os.path.exists(song):
+                    sid = get_hash(song)
+                else:
+                    sid = None
+                if not sid:
+                    self.dispatch_to_ui(lambda: self.cb_force_reprocess.configure(text=base_txt))
+                    return
+                sdir = os.path.join(output_dir, sid)
+                if not os.path.exists(sdir):
+                    suffix = translations[self.lang].get("no_cache", " (Daha Önce İşlenmemiş)")
+                    self.dispatch_to_ui(lambda: self.cb_force_reprocess.configure(text=base_txt + suffix))
+                    return
+                v5f = {
+                    'pre_restore': bool(self.enable_pre_restore_var.get()),
+                    'crowd': bool(self.enable_crowd_removal_var.get()),
+                    'tta': bool(self.enable_tta_var.get()),
+                    'stem6': bool(self.enable_6stem_var.get()),
+                }
+                paths = get_audio_paths(sdir, uvr_model=uvr_m, v5_flags=v5f)
+                cached = all(p and os.path.exists(p) for p in paths)
+                suffix = " (Önbellekte Hazır ✅)" if cached else translations[self.lang].get("no_cache", " (Daha Önce İşlenmemiş)")
+                self.dispatch_to_ui(lambda: self.cb_force_reprocess.configure(text=base_txt + suffix))
+            except Exception:
+                pass
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     def _check_ui_queue(self):
         try:

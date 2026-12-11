@@ -22,9 +22,9 @@ def is_final_cover_file(filename: str, is_root: bool = False) -> bool:
     return False
 
 
-def scan_output_cache(output_root: str) -> Dict:
+def scan_output_cache(output_root: str, extra_cache_dirs: List[str] = None) -> Dict:
     """
-    Returns breakdown of disk usage in song_output/:
+    Returns breakdown of disk usage in song_output/ (and optional extra cache dirs):
     - cache_bytes, cache_files, final_bytes, final_files, folder_count
     """
     stats = {
@@ -34,55 +34,86 @@ def scan_output_cache(output_root: str) -> Dict:
         "final_files": 0,
         "folder_count": 0,
     }
-    if not os.path.exists(output_root):
-        return stats
+    if os.path.exists(output_root):
+        for entry in os.scandir(output_root):
+            if entry.is_file():
+                if is_final_cover_file(entry.name, is_root=True):
+                    stats["final_bytes"] += entry.stat().st_size
+                    stats["final_files"] += 1
+            elif entry.is_dir():
+                if entry.name.lower() == "youtube_downloads":
+                    continue
+                stats["folder_count"] += 1
+                for root, _, files in os.walk(entry.path):
+                    for fname in files:
+                        fpath = os.path.join(root, fname)
+                        try:
+                            sz = os.path.getsize(fpath)
+                        except OSError:
+                            continue
+                        if is_final_cover_file(fname, is_root=False):
+                            stats["final_bytes"] += sz
+                            stats["final_files"] += 1
+                        else:
+                            stats["cache_bytes"] += sz
+                            stats["cache_files"] += 1
 
-    for entry in os.scandir(output_root):
-        if entry.is_file():
-            if is_final_cover_file(entry.name, is_root=True):
-                stats["final_bytes"] += entry.stat().st_size
-                stats["final_files"] += 1
-        elif entry.is_dir():
-            if entry.name.lower() == "youtube_downloads":
-                continue
-            stats["folder_count"] += 1
-            for root, _, files in os.walk(entry.path):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    try:
-                        sz = os.path.getsize(fpath)
-                    except OSError:
-                        continue
-                    if is_final_cover_file(fname, is_root=False):
-                        stats["final_bytes"] += sz
-                        stats["final_files"] += 1
-                    else:
-                        stats["cache_bytes"] += sz
-                        stats["cache_files"] += 1
+    for extra_dir in (extra_cache_dirs or []):
+        if not extra_dir or not os.path.exists(extra_dir):
+            continue
+        for root, _, files in os.walk(extra_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    stats["cache_bytes"] += os.path.getsize(fpath)
+                    stats["cache_files"] += 1
+                except OSError:
+                    continue
     return stats
 
 
-def clean_intermediate_cache(output_root: str, keep_manifests: bool = False) -> Dict:
+def clean_intermediate_cache(output_root: str, keep_manifests: bool = False, extra_cache_dirs: List[str] = None) -> Dict:
     """
     Safely deletes intermediate UVR5/RVC/TTA .wav cache files in song_output/<song_id>/
-    while preserving 100% of finished covers in both root and subfolders.
+    (and optional extra cache directories like datasets/_cache)
+    while preserving 100% of finished covers and finished datasets.
     """
     removed_bytes = 0
     removed_files = 0
-    if not os.path.exists(output_root):
-        return {"removed_bytes": 0, "removed_files": 0}
+    if os.path.exists(output_root):
+        for entry in os.scandir(output_root):
+            if not entry.is_dir():
+                continue
+            if entry.name.lower() == "youtube_downloads":
+                continue
+            for root, _, files in os.walk(entry.path):
+                for fname in files:
+                    if is_final_cover_file(fname, is_root=False):
+                        continue
+                    if keep_manifests and fname == "cache_manifest.json":
+                        continue
+                    fpath = os.path.join(root, fname)
+                    try:
+                        sz = os.path.getsize(fpath)
+                        os.remove(fpath)
+                        removed_bytes += sz
+                        removed_files += 1
+                    except Exception:
+                        pass
 
-    for entry in os.scandir(output_root):
-        if not entry.is_dir():
+            # Prune completely empty subdirs after cleanup
+            for root, dirs, files in os.walk(entry.path, topdown=False):
+                if not dirs and not files:
+                    try:
+                        os.rmdir(root)
+                    except Exception:
+                        pass
+
+    for extra_dir in (extra_cache_dirs or []):
+        if not extra_dir or not os.path.exists(extra_dir):
             continue
-        if entry.name.lower() == "youtube_downloads":
-            continue
-        for root, _, files in os.walk(entry.path):
+        for root, dirs, files in os.walk(extra_dir, topdown=False):
             for fname in files:
-                if is_final_cover_file(fname, is_root=False):
-                    continue
-                if keep_manifests and fname == "cache_manifest.json":
-                    continue
                 fpath = os.path.join(root, fname)
                 try:
                     sz = os.path.getsize(fpath)
@@ -91,10 +122,7 @@ def clean_intermediate_cache(output_root: str, keep_manifests: bool = False) -> 
                     removed_files += 1
                 except Exception:
                     pass
-
-        # Prune completely empty subdirs after cleanup
-        for root, dirs, files in os.walk(entry.path, topdown=False):
-            if not dirs and not files:
+            if root != extra_dir and not os.listdir(root):
                 try:
                     os.rmdir(root)
                 except Exception:

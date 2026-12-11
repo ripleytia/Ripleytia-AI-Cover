@@ -8,10 +8,11 @@ Provides:
 
 import os
 from math import gcd
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 import scipy.signal
+import scipy.ndimage
 
 
 def _align_audio_pair(ref_data: np.ndarray, ref_sr: int, proc_data: np.ndarray, proc_sr: int):
@@ -379,3 +380,199 @@ def apply_vocal_rescue_shield(
         os.remove(output_path)
     os.replace(tmp_out, output_path)
     return output_path
+
+
+def apply_ms_debleed_v5(
+    vocal_path: str,
+    inst_path: str,
+    output_path: Optional[str] = None,
+    progress_cb=None,
+) -> str:
+    """
+    Mid-Side (M/S) Stereo De-Bleed V5:
+    Protects 100% of the center (Mid) vocal body while suppressing residual high-frequency
+    stereo (Side) bleed (e.g. wide acoustic guitars, cymbals, pads) where the instrumental
+    Side spectrum strongly dominates. Safely no-ops on mono tracks.
+    """
+    if not os.path.exists(vocal_path) or not os.path.exists(inst_path):
+        return vocal_path
+
+    if output_path is None:
+        output_path = vocal_path
+
+    try:
+        voc_raw, voc_sr = sf.read(vocal_path, dtype="float32")
+        inst_raw, inst_sr = sf.read(inst_path, dtype="float32")
+    except Exception as e:
+        if progress_cb:
+            progress_cb(f"   [M/S De-Bleed Uyarısı] {e}")
+        return vocal_path
+
+    voc, inst, sr = _align_audio_pair(voc_raw, voc_sr, inst_raw, inst_sr)
+    if voc.ndim != 2 or voc.shape[1] != 2 or len(voc) < 4096:
+        return vocal_path
+
+    v_mid = 0.5 * (voc[:, 0] + voc[:, 1])
+    v_side = 0.5 * (voc[:, 0] - voc[:, 1])
+    i_side = 0.5 * (inst[:, 0] - inst[:, 1])
+
+    v_mid_rms = float(np.sqrt(np.mean(v_mid ** 2))) + 1e-8
+    v_side_rms = float(np.sqrt(np.mean(v_side ** 2)))
+    # Skip if track is essentially mono (no meaningful stereo side spread)
+    if (v_side_rms / v_mid_rms) < 0.03:
+        if progress_cb:
+            progress_cb("   [M/S De-Bleed V5] Mono/merkez ağırlıklı kayıt: ana vokal çekirdeği dokunulmadan korundu.")
+        return vocal_path
+
+    n_fft = 4096
+    hop = 1024
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    high_band = 1.0 / (1.0 + np.exp(-(freqs - 1500.0) / 400.0))
+    high_band = high_band.astype(np.float32)[:, None]
+
+    _, _, Zv_side = scipy.signal.stft(v_side, fs=sr, nperseg=n_fft, noverlap=n_fft - hop)
+    _, _, Zi_side = scipy.signal.stft(i_side, fs=sr, nperseg=n_fft, noverlap=n_fft - hop)
+
+    mag_vs = np.abs(Zv_side) + 1e-7
+    mag_is = np.abs(Zi_side)
+    # Ratio of instrumental side energy vs vocal side energy
+    bleed_ratio = mag_is / mag_vs
+    # Suppress where instrumental side > 1.8x vocal side above ~1.5kHz
+    atten = np.clip(1.0 - 0.72 * np.clip((bleed_ratio - 1.6) / 3.0, 0.0, 1.0), 0.28, 1.0)
+    atten = scipy.ndimage.gaussian_filter(atten.astype(np.float32), sigma=(1.2, 1.5))
+    gain_side = (1.0 - high_band) + high_band * atten
+
+    _, v_side_clean = scipy.signal.istft(Zv_side * gain_side, fs=sr, nperseg=n_fft, noverlap=n_fft - hop)
+    min_len = len(v_mid)
+    v_side_clean = v_side_clean[:min_len]
+    if len(v_side_clean) < min_len:
+        v_side_clean = np.pad(v_side_clean, (0, min_len - len(v_side_clean)))
+
+    out_L = v_mid + v_side_clean
+    out_R = v_mid - v_side_clean
+    out_audio = np.stack([out_L, out_R], axis=-1).astype(np.float32)
+
+    peak = float(np.max(np.abs(out_audio)))
+    if peak > 0.999:
+        out_audio *= 0.999 / peak
+
+    removed_side_pct = max(0.0, (1.0 - float(np.mean(gain_side))) * 100.0)
+    if progress_cb:
+        progress_cb(f"   [M/S De-Bleed V5] Stereo yan kanaldaki %{removed_side_pct:.1f} gitar/zil sızıntısı temizlendi (Mid vokal %100 korundu).")
+
+    tmp_out = output_path + ".tmp.wav"
+    sf.write(tmp_out, out_audio, sr)
+    if os.path.exists(output_path):
+        os.remove(output_path)
+    os.replace(tmp_out, output_path)
+    return output_path
+
+
+def measure_track_reverb_ratio(audio_path: str) -> float:
+    """
+    Estimates diffuse reverb intensity in [0.0, 1.0] from an isolated vocal track
+    using mid-high Side/Mid decorrelation and active vocal tail decay.
+    """
+    if not audio_path or not os.path.exists(audio_path):
+        return 0.4
+    try:
+        info = sf.info(audio_path)
+        max_frames = int(info.samplerate * 45)
+        y, sr = sf.read(audio_path, frames=min(info.frames, max_frames), dtype="float32")
+        if len(y) < sr * 2:
+            return 0.3
+        if y.ndim == 2:
+            mid = 0.5 * (y[:, 0] + y[:, 1])
+            side = 0.5 * (y[:, 0] - y[:, 1])
+            _, _, Zm = scipy.signal.stft(mid, fs=sr, nperseg=2048, noverlap=1536)
+            _, _, Zs = scipy.signal.stft(side, fs=sr, nperseg=2048, noverlap=1536)
+            freqs = np.fft.rfftfreq(2048, d=1.0 / sr)
+            band = (freqs >= 1200.0) & (freqs <= 7000.0)
+            side_ratio = float(np.mean(np.abs(Zs[band])) / (np.mean(np.abs(Zm[band])) + 1e-7))
+        else:
+            mid = y
+            side_ratio = 0.15
+
+        hop_f = int(sr * 0.05)
+        trimmed = mid[: (len(mid) // hop_f) * hop_f].reshape(-1, hop_f)
+        frm_rms = np.sqrt(np.mean(trimmed ** 2, axis=1))
+        # Ignore dead-silent intro/outro (>5% of peak) to check inter-phrase reverb decay
+        voiced_floor = float(np.max(frm_rms)) * 0.03
+        non_dead = frm_rms[frm_rms > voiced_floor]
+        if len(non_dead) > 10 and (float(np.min(frm_rms)) < float(np.percentile(frm_rms, 90)) * 0.5):
+            tail_ratio = float(np.percentile(non_dead, 15) / (np.percentile(non_dead, 85) + 1e-7))
+        else:
+            # Sustained/unpaused vocal: rely primarily on stereo decorrelated diffuse tail ratio
+            tail_ratio = 0.0
+
+        score = float(np.clip(0.65 * min(1.0, max(0.0, side_ratio - 0.05) / 0.45) + 0.35 * min(1.0, tail_ratio / 0.35), 0.0, 1.0))
+        return round(score, 3)
+    except Exception:
+        return 0.4
+
+
+def fuse_karaoke_consensus_v5(
+    karaoke_lead_paths: List[str],
+    ref_vocal_path: str,
+    out_lead_path: str,
+    out_backup_path: str,
+    progress_cb=None,
+) -> Tuple[str, str]:
+    """
+    Fuses multiple Karaoke Roformer lead extractions via complex STFT consensus,
+    derives phase-clean backing vocals by subtraction from the vocal mix, and applies
+    Acoustic Solo Guard if no meaningful backing vocals are present.
+    """
+    valid_leads = [p for p in karaoke_lead_paths if p and os.path.exists(p)]
+    if not valid_leads:
+        return ref_vocal_path, out_backup_path
+
+    if len(valid_leads) == 1:
+        shutil_copy_src = valid_leads[0]
+        y_l, sr_l = sf.read(shutil_copy_src, dtype="float32")
+        sf.write(out_lead_path, y_l, sr_l)
+    else:
+        out_lead_path = compute_multi_model_spectral_ensemble(
+            valid_leads, out_lead_path, mode="vocal", progress_cb=progress_cb
+        )
+
+    # Derive residual backing vocals cleanly
+    ref_raw, ref_sr = sf.read(ref_vocal_path, dtype="float32")
+    lead_raw, lead_sr = sf.read(out_lead_path, dtype="float32")
+    ref_al, lead_al, sr = _align_audio_pair(ref_raw, ref_sr, lead_raw, lead_sr)
+    backup_al = (ref_al - lead_al).astype(np.float32)
+
+    lead_rms = float(np.sqrt(np.mean(lead_al ** 2))) + 1e-7
+    back_rms = float(np.sqrt(np.mean(backup_al ** 2)))
+    back_ratio = back_rms / lead_rms
+
+    # Solo / Acoustic Guitar Guard: when negligible backing energy exists, restore any thinned core vocal body
+    if back_ratio < 0.09:
+        if progress_cb:
+            progress_cb(
+                f"   [Karaoke Konsensüs V5] Solo vokal / akustik yapı algılandı (Geri vokal oranı %{back_ratio * 100:.1f}): ana heceler tam korunuyor."
+            )
+        out_lead_path = apply_spectral_shield_v3(
+            ref_path=ref_vocal_path,
+            proc_path=out_lead_path,
+            output_path=out_lead_path,
+            stem_label="Karaoke Koruması",
+            mode="vocal",
+            progress_cb=progress_cb,
+        )
+    else:
+        if progress_cb:
+            progress_cb(
+                f"   [Karaoke Konsensüs V5] {len(valid_leads)} Karaoke Roformer birleştirildi (Geri vokal oranı %{back_ratio * 100:.1f})."
+            )
+
+    pk_b = float(np.max(np.abs(backup_al)))
+    if pk_b > 0.999:
+        backup_al *= 0.999 / pk_b
+    tmp_b = out_backup_path + ".tmp.wav"
+    sf.write(tmp_b, backup_al, sr)
+    if os.path.exists(out_backup_path):
+        os.remove(out_backup_path)
+    os.replace(tmp_b, out_backup_path)
+
+    return out_lead_path, out_backup_path

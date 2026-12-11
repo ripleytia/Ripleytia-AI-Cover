@@ -8,6 +8,9 @@ ENV/
 # Large Model Weights & Datasets
 mdxnet_models/*.onnx
 mdxnet_models/*.ckpt
+mdxnet_models/*.pth
+mdxnet_models/*.th
+mdxnet_models/*.part
 rvc_models/*/*.pth
 rvc_models/*/*.index
 rvc_models/*/*.npy
@@ -17,24 +20,25 @@ rvc_models/rmvpe.pt
 datasets/
 song_output/*
 
-# Keep directory placeholders
+# Keep directory placeholders & screenshots
 !song_output/OUTPUT.txt
 !rvc_models/MODELS.txt
 !rvc_models/public_models.json
 !mdxnet_models/model_data.json
+!assets/screenshots/*.png
 
 # Build / Packaging / Local Config
 dist/
 build/
+build_installer/
 *.spec
 __pycache__/
 *.py[cod]
 *.zip
+*.part
 *.wav
 *.mp3
 publish_release.py
 settings.json
-
 release_dist/
-
 _uvr5_special_verification_20261104/
